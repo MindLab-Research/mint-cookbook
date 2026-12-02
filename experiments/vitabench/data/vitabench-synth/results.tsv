@@ -1,0 +1,2 @@
+version	date	requested	generated	feasible	feas_pass_rate	teacher_eval_n	avg_reward	pass_hat_1	reward1_count	sft_records	err_recovery_pct	notes
+instore_v1	2026-06-12	200	126	125	0.998	125	0.4000	0.4000	50	50	16.0	首个完整 instore 生成+teacher eval；补齐 store_product_evidence_binding(第5类失败模式)+修复 cancel 预约回种/distraction 选中/[T]标签污染/cancelled行时间误判。GLM-5.1 teacher，concurrency 8，wall 115min，$0.30/conv

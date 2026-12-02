@@ -89,12 +89,9 @@ def is_sampler_model_path(model_ref: str) -> bool:
 async def create_sampling_client(service_client: Any, base_model: str) -> Any:
     client_kwargs = {"model_path": base_model} if is_sampler_model_path(base_model) else {"base_model": base_model}
     create_fn = getattr(service_client, "create_sampling_client_async", None)
-    if callable(create_fn):
-        return await resolve_api_result_async(create_fn(**client_kwargs))
-    create_fn = getattr(service_client, "create_sampling_client", None)
-    if callable(create_fn):
-        return resolve_api_result(create_fn(**client_kwargs))
-    raise RuntimeError("Service client must expose create_sampling_client")
+    if not callable(create_fn):
+        raise RuntimeError("Service client must expose create_sampling_client_async")
+    return await resolve_api_result_async(create_fn(**client_kwargs))
 
 
 def resolve_api_result(maybe_result: Any) -> Any:
@@ -235,15 +232,18 @@ class TeeStream:
 
 
 def prepare_run_dir(log_path: Path) -> Path:
-    """Create run directory; symlink artifacts/runs/latest for smoke runs only."""
+    """Create run directory; symlink artifacts/smoke/latest for smoke runs only."""
     log_path.mkdir(parents=True, exist_ok=True)
     if "smoke" in log_path.name:
-        latest = log_path.parent / "latest"
+        smoke_dir = log_path.resolve().parent
+        if smoke_dir.name != "smoke":
+            smoke_dir = EXPERIMENT_DIR / "artifacts" / "smoke"
+            smoke_dir.mkdir(parents=True, exist_ok=True)
+        latest = smoke_dir / "latest"
         if latest.is_symlink() or latest.is_file():
             latest.unlink()
         elif latest.exists():
             shutil.rmtree(latest)
-        latest.parent.mkdir(parents=True, exist_ok=True)
         latest.symlink_to(log_path.resolve(), target_is_directory=True)
     return log_path
 
@@ -509,6 +509,7 @@ async def sample_assistant_text(
         max_tokens=max(int(args.eval_max_tokens), 1),
         temperature=float(args.eval_temperature),
         top_p=float(args.eval_top_p),
+        seed=int(args.seed),
     )
     kwargs = {
         "prompt": types.ModelInput.from_ints(tokens=prompt_tokens),
@@ -516,15 +517,9 @@ async def sample_assistant_text(
         "sampling_params": sampling_params,
     }
     sample_fn = getattr(sampler, "sample_async", None)
-    if callable(sample_fn):
-        result = await resolve_api_result_async(sample_fn(**kwargs))
-    else:
-        sample_fn = getattr(sampler, "sample", None)
-        if not callable(sample_fn):
-            raise RuntimeError("Sampler must expose sample or sample_async")
-        result = await asyncio.to_thread(
-            lambda: resolve_api_result(sample_fn(**kwargs))
-        )
+    if not callable(sample_fn):
+        raise RuntimeError("Sampler must expose sample_async")
+    result = await resolve_api_result_async(sample_fn(**kwargs))
     return tokenizer.decode(extract_completion_tokens(result)).strip()
 
 

@@ -1,0 +1,16 @@
+default:
+  base_url: "https://api.novita.ai/v3/openai/chat/completions"
+  temperature: 0.0
+  max_input_tokens: 131072
+  headers:
+    Accept: "*/*"
+    Content-Type: "application/json"
+    Authorization: "Bearer ${NOVITA_API_KEY:}"
+
+models:
+  - name: zai-org/glm-5.1
+    max_tokens: 131072
+    max_input_tokens: 131072
+    cost_1m_token_dollar:
+      prompt_price: 1.4
+      completion_price: 4.4

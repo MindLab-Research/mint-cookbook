@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+generated/
+synth_tasks/
+*.egg-info/
+.env
+data/
+reference/
+wip/

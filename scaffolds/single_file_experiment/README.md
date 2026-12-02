@@ -14,12 +14,14 @@ The goal is not identical experiments. The goal is that every experiment starts 
 - same baseline eval snapshot layout (`run.json`, `console.log`, `eval/examples.jsonl`, `eval/predictions.jsonl`, `eval/metrics.json`) and `METRIC name=value` output
 - same rule that the eval snapshot is the required minimum, while the generic SFT path only emits append-only train/eval streams when the matching cadence flags are enabled; richer benchmark-specific logging still belongs to `$new-experiment-plus`; see `../README.md` artifact contract
 - same default dependency chain in `pyproject.toml.tpl`: `mindlab-toolkit` + `tinker==0.15.0` + `transformers`; the dependency pin is still published as `tinker==0.15.0`, but the scaffold code uses `mint` runtime names by default
+- same expectation that a concrete experiment `AGENTS.md`, when present, stays thin and records only experiment-local deltas rather than restating the shared repo/scaffold doc-role matrix
 
 Companion templates in this directory provide the rest of the experiment shell:
 
 - `README.md.tpl`
 - `autoresearch.sh.tpl`
 - `autoresearch.md.tpl`
+- `autoresearch_registry.md.tpl`
 - `pyproject.toml.tpl`
 - `env.tpl` (source template for a gitignored local `.env`; the repo-root `.env.example` remains the only checked-in live env template)
 - `data/sources.yaml.tpl`

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Eval-first chat-quality DPO experiment on MinT."""
+"""Eval-first DPO experiment for tinker-cookbook preference datasets on MinT."""
 
 from __future__ import annotations
 
@@ -26,7 +26,8 @@ DATA_DIR = EXPERIMENT_DIR / "data"
 DEFAULT_LOG_PATH = EXPERIMENT_DIR / "artifacts" / "latest"
 DEFAULT_HF_HOME = "~/.cache/huggingface"
 DEFAULT_BASE_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
-DEFAULT_TRAIN_DATA_PATH = DATA_DIR / "train" / "full.jsonl"
+DEFAULT_TRAIN_DATA_PATH = DATA_DIR / "train" / "mix" / "full.jsonl"
+DEFAULT_EVAL_DATA_PATH = DATA_DIR / "eval" / "hhh" / "full.jsonl"
 LOCAL_ENV_KEYS = {"MINT_API_KEY", "MINT_BASE_URL"}
 WHITESPACE_RE = re.compile(r"\s+")
 PAIR_TEXT_PREVIEW_CHARS = 240
@@ -120,7 +121,7 @@ async def resolve_api_result_async(maybe_result: Any) -> Any:
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(
-        description="Run an eval-first chat-quality DPO experiment on MinT."
+        description="Run an eval-first MinT DPO experiment for tinker preference datasets."
     )
     parser.add_argument("--train-data", default=str(DEFAULT_TRAIN_DATA_PATH), help="Path to training JSONL.")
     parser.add_argument(
@@ -128,8 +129,9 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default="",
         help=(
             "Path to held-out eval JSONL. Required for --dry-run, --eval-only, "
-            "and final eval during training. Use data/eval/smoke.jsonl for local "
-            "validation and data/eval/full.jsonl for the held-out benchmark."
+            "and final eval during training. Use an explicit family path such as "
+            "data/eval/hhh/smoke.jsonl for local validation and "
+            "data/eval/hhh/full.jsonl for held-out eval."
         ),
     )
     parser.add_argument("--log-path", default=str(DEFAULT_LOG_PATH))
@@ -147,18 +149,44 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     parser.add_argument("--eval-only", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
     parser.add_argument("--eval-limit", type=int, default=0, help="Cap eval rows; 0 means all.")
-    parser.add_argument("--max-concurrent-requests", type=int, default=8)
+    parser.add_argument(
+        "--allow-train-eval-overlap",
+        action="store_true",
+        help=(
+            "Allow prompt-fingerprint overlap between train and eval files. "
+            "Use this only when reproducing the upstream tinker recipe exactly "
+            "from native dataset splits that are not prompt-deduped."
+        ),
+    )
+    parser.add_argument(
+        "--max-concurrent-requests",
+        type=int,
+        default=8,
+        help=(
+            "Maximum concurrent preference pairs scored during eval/train-side sampling. "
+            "Each pair issues chosen+rejected logprob RPCs."
+        ),
+    )
     parser.add_argument("--mint-timeout", type=float, default=600.0)
-    parser.add_argument("--rank", type=int, default=16)
+    parser.add_argument("--rank", type=int, default=32)
     parser.add_argument("--learning-rate", type=float, default=1e-5)
     parser.add_argument("--num-epochs", type=int, default=1)
     parser.add_argument("--max-steps", type=int, default=0, help="Cap total steps; 0 means full epochs.")
-    parser.add_argument("--batch-size", type=int, default=8)
+    parser.add_argument("--batch-size", type=int, default=256)
     parser.add_argument("--lr-schedule", choices=("linear", "cosine", "constant"), default="linear")
     parser.add_argument("--dpo-beta", type=float, default=0.1)
-    parser.add_argument("--max-length", type=int, default=4096)
+    parser.add_argument("--max-length", type=int, default=8192)
     parser.add_argument("--eval-every", type=int, default=0, help="Run held-out eval every N completed steps.")
-    parser.add_argument("--save-every", type=int, default=0, help="Save checkpoint every N completed steps.")
+    parser.add_argument("--save-every", type=int, default=20, help="Save checkpoint every N completed steps.")
+    parser.add_argument(
+        "--skip-final-eval",
+        action="store_true",
+        help=(
+            "Finish training after saving final state/sampler checkpoints without running the final "
+            "--eval-data pass inline. Use this when the training step is healthy but inline post-train "
+            "eval is too unstable or expensive on the current backend."
+        ),
+    )
     parser.add_argument(
         "--train-metrics-every",
         type=int,
@@ -177,14 +205,14 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     )
     parser.add_argument(
         "--batch-group-key",
-        default="group_id",
+        default="",
         help="Dotted key used to spread repeated prompts apart across batches. Empty string disables grouping.",
     )
     parser.add_argument(
         "--allow-partial-batch",
         dest="allow_partial_batch",
         action="store_true",
-        default=True,
+        default=False,
         help="Keep the last partial batch.",
     )
     parser.add_argument(
@@ -741,9 +769,6 @@ async def create_training_client(
     client_kwargs = {
         "base_model": args.base_model,
         "rank": int(args.rank),
-        "train_mlp": True,
-        "train_attn": True,
-        "train_unembed": True,
     }
     create_fn = getattr(service_client, "create_lora_training_client_async", None)
     if callable(create_fn):
@@ -762,13 +787,17 @@ async def create_training_client(
     return training_client
 
 
-async def save_weights_for_sampling(training_client: Any) -> Any:
+async def save_weights_for_sampling(training_client: Any, *, name: str | None = "eval") -> Any:
     fn = getattr(training_client, "save_weights_and_get_sampling_client_async", None)
     if callable(fn):
-        return await resolve_api_result_async(fn(name="eval"))
+        if name is None:
+            return await resolve_api_result_async(fn())
+        return await resolve_api_result_async(fn(name=name))
     fn = getattr(training_client, "save_weights_and_get_sampling_client", None)
     if callable(fn):
-        return resolve_api_result(fn(name="eval"))
+        if name is None:
+            return resolve_api_result(fn())
+        return resolve_api_result(fn(name=name))
     raise RuntimeError("Training client must expose save_weights_and_get_sampling_client")
 
 
@@ -1168,6 +1197,19 @@ def build_full_conversation_tokens(
     return full_tokens, prefix_len
 
 
+def truncate_preference_tokens(
+    full_tokens: list[int],
+    prefix_len: int,
+    *,
+    max_length: int,
+) -> tuple[list[int], int]:
+    """Match the official tinker truncation: drop tokens from the right."""
+    if max_length <= 0 or len(full_tokens) <= max_length:
+        return full_tokens, prefix_len
+    truncated = full_tokens[:max_length]
+    return truncated, min(prefix_len, len(truncated))
+
+
 def build_preference_datum(
     tokenizer: Any,
     messages: list[dict[str, str]],
@@ -1176,11 +1218,14 @@ def build_preference_datum(
     max_length: int,
 ) -> tuple[Any, Any, int]:
     full_tokens, prefix_len = build_full_conversation_tokens(tokenizer, messages, completion)
-    if max_length > 0 and len(full_tokens) > max_length:
-        full_tokens = full_tokens[:max_length]
+    full_tokens, prefix_len = truncate_preference_tokens(
+        full_tokens,
+        prefix_len,
+        max_length=max_length,
+    )
     weights = [0.0] * min(prefix_len, len(full_tokens)) + [1.0] * max(len(full_tokens) - prefix_len, 0)
-    if len(full_tokens) < 2 or sum(weights[1:]) <= 0:
-        raise RuntimeError("Preference datum does not contain enough completion tokens")
+    if len(full_tokens) < 2:
+        raise RuntimeError("Preference datum does not contain enough tokens")
     datum = types.Datum(
         model_input=types.ModelInput.from_ints(tokens=full_tokens[:-1]),
         loss_fn_inputs={
@@ -1411,21 +1456,42 @@ async def run_eval(
     eval_rows: list[dict[str, Any]],
     args: argparse.Namespace,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, float]]:
-    semaphore = asyncio.Semaphore(max(int(args.max_concurrent_requests), 1))
-    eval_pairs = await asyncio.gather(
-        *(
-            score_pair(
-                sampler,
-                tokenizer,
-                row,
-                max_length=int(args.max_length),
-                semaphore=semaphore,
+    concurrency = max(int(args.max_concurrent_requests), 1)
+    semaphore = asyncio.Semaphore(concurrency)
+    total = len(eval_rows)
+    eval_examples: list[dict[str, Any]] = []
+    predictions: list[dict[str, Any]] = []
+    started_at = time.time()
+    progress_every = max(concurrency * 8, 64)
+    for batch_start in range(0, total, concurrency):
+        batch_rows = eval_rows[batch_start : batch_start + concurrency]
+        eval_pairs = await asyncio.gather(
+            *(
+                score_pair(
+                    sampler,
+                    tokenizer,
+                    row,
+                    max_length=int(args.max_length),
+                    semaphore=semaphore,
+                )
+                for row in batch_rows
             )
-            for row in eval_rows
         )
-    )
-    eval_examples = [example for example, _ in eval_pairs]
-    predictions = [prediction for _, prediction in eval_pairs]
+        eval_examples.extend(example for example, _ in eval_pairs)
+        predictions.extend(prediction for _, prediction in eval_pairs)
+        completed = len(predictions)
+        if completed == total or completed % progress_every == 0:
+            elapsed = time.time() - started_at
+            rate = completed / elapsed if elapsed > 0 else 0.0
+            eta_seconds = (total - completed) / rate if rate > 0 else 0.0
+            print(
+                "eval_progress: "
+                f"completed={completed}/{total} "
+                f"elapsed_seconds={elapsed:.1f} "
+                f"pairs_per_second={rate:.3f} "
+                f"eta_seconds={eta_seconds:.1f}",
+                flush=True,
+            )
     metrics = compute_eval_metrics(predictions)
     return eval_examples, predictions, metrics
 
@@ -1475,7 +1541,8 @@ async def run_train(
     eval_every = int(args.eval_every)
     save_every = int(args.save_every)
     state_name_prefix = build_state_save_name(args.base_model, log_path)
-    semaphore = asyncio.Semaphore(max(int(args.max_concurrent_requests), 1))
+    max_concurrent_requests = int(args.max_concurrent_requests)
+    semaphore = asyncio.Semaphore(max(max_concurrent_requests, 1))
     last_step_metrics: dict[str, Any] = {}
     train_metrics_every = int(args.train_metrics_every)
     train_metrics_enabled = train_metrics_every > 0
@@ -1509,15 +1576,20 @@ async def run_train(
             num_tokens = 0
             for payload in pair_payloads:
                 datums.extend([payload["chosen_datum"], payload["rejected_datum"]])
-                num_tokens += int(payload["chosen_tokens"]) + int(payload["rejected_tokens"])
+            num_tokens = sum(int(datum.model_input.length) for datum in datums)
             for payload in reference_pair_payloads:
                 reference_inputs.extend([payload["chosen_input"], payload["rejected_input"]])
-            ref_logprob_seqs = await asyncio.gather(
-                *(
-                    compute_logprobs_with_semaphore(reference_client, model_input, semaphore)
-                    for model_input in reference_inputs
+            if max_concurrent_requests <= 0:
+                ref_logprob_seqs = await asyncio.gather(
+                    *(compute_logprobs(reference_client, model_input) for model_input in reference_inputs)
                 )
-            )
+            else:
+                ref_logprob_seqs = await asyncio.gather(
+                    *(
+                        compute_logprobs_with_semaphore(reference_client, model_input, semaphore)
+                        for model_input in reference_inputs
+                    )
+                )
             chosen_ref_logprobs, rejected_ref_logprobs = score_reference_pair_payloads(
                 ref_logprob_seqs,
                 reference_pair_payloads,
@@ -1843,9 +1915,10 @@ async def main_async() -> int:
         eval_rows = eval_rows[: args.eval_limit]
 
     train_rows: list[dict[str, Any]] | None = None
-    if train_path.exists():
+    should_load_train_rows = not args.eval_only
+    if should_load_train_rows and train_path.exists():
         train_rows = normalize_train_rows(train_path)
-    elif not args.eval_only and not args.dry_run:
+    elif should_load_train_rows and not args.dry_run:
         raise RuntimeError(f"train data not found at {train_path}")
 
     train_ids = (
@@ -1855,7 +1928,7 @@ async def main_async() -> int:
     )
     eval_ids = [str(row["prompt_fingerprint"]) for row in eval_rows]
     overlap = audit_overlap(train_ids, eval_ids)
-    if overlap["overlap_count"] > 0 and not args.dry_run:
+    if overlap["overlap_count"] > 0 and not args.dry_run and not args.allow_train_eval_overlap:
         raise RuntimeError(f"Train/eval overlap detected: {overlap['overlap_preview']}")
 
     if args.dry_run:
@@ -1949,8 +2022,13 @@ async def main_async() -> int:
             resume_state_path=resume_state_path or None,
         )
         tokenizer = get_tokenizer(training_client, args.base_model)
-        reference_model = args.reference_model.strip() or args.base_model
-        reference_client = await create_sampling_client(service_client, reference_model)
+        reference_model_arg = args.reference_model.strip()
+        if reference_model_arg:
+            reference_model = reference_model_arg
+            reference_client = await create_sampling_client(service_client, reference_model)
+        else:
+            reference_model = args.base_model
+            reference_client = await save_weights_for_sampling(training_client, name="reference")
         reference_tokenizer = tokenizer if reference_model == args.base_model else get_tokenizer(reference_client, reference_model)
         train_metrics = await run_train(
             training_client,
@@ -1988,6 +2066,31 @@ async def main_async() -> int:
             checkpoint_row["sampler_path"] = final_sampler_path
         if len(checkpoint_row) > 5:
             append_jsonl(run_dir / "train" / "checkpoints.jsonl", checkpoint_row)
+        if args.skip_final_eval:
+            write_outputs(
+                run_dir,
+                args=args,
+                extra_payload={
+                    "overlap": overlap,
+                    "train_data": str(train_path),
+                    "eval_data": str(eval_path),
+                    "train_metrics": train_metrics,
+                    "reference_model": reference_model,
+                    "state_path": final_state_path,
+                    "sampler_path": final_sampler_path,
+                    "skipped_final_eval": True,
+                },
+            )
+            emit_metric_lines(train_metrics)
+            write_run_metadata(
+                run_dir,
+                args,
+                status="completed",
+                started_at=started_at,
+                ended_at=time.time(),
+                include_append_streams=metadata_includes_append_streams,
+            )
+            return 0
         if final_sampler_path:
             sampler = await create_sampling_client(service_client, final_sampler_path)
         else:

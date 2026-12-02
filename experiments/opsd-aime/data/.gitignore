@@ -1,0 +1,7 @@
+/train/full.jsonl
+!/train/smoke.jsonl
+!/eval/full.jsonl
+!/eval/aime2024.jsonl
+!/eval/aime2025.jsonl
+!/eval/aime2026.jsonl
+!/eval/smoke.jsonl

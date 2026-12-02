@@ -50,6 +50,7 @@ Current runtime choices across this repo:
 | fingpt       | mint    | same cluster / account plane as lawbench |
 | dapo-aime  | mint    | RL path on MinT (`mint` SDK; same patterns as lawbench/fingpt/chat-dpo) |
 | chat-dpo     | mint    | concrete DPO experiment; mint-native preference training and sampler-checkpoint eval |
+| opsd-aime  | mint    | OPSD self-distillation RL path on MinT; first-class `opsd` profile + numbered autoresearch line |
 
 ## Chat vs token language
 
@@ -85,10 +86,13 @@ Examples:
 ```
 artifacts/
 ├── latest/                                        # scratch pad for interactive runs
-├── sft-1epoch-qwen3-4b-20260417-143022/
-├── eval-only-qwen3-4b-20260417-091530/
-├── smoke-eval-20260416-220000/
-└── smoke-sft-20260416-223000/
+├── runs/
+│   ├── sft-1epoch-qwen3-4b-20260417-143022/
+│   └── eval-only-qwen3-4b-20260417-091530/
+└── smoke/
+    ├── latest -> smoke-eval-20260416-220000/       # symlink to most recent smoke run
+    ├── smoke-eval-20260416-220000/
+    └── smoke-sft-20260416-223000/
 ```
 
 ### Rules
@@ -117,9 +121,10 @@ artifacts/
    sufficient — this repo does not run large-scale parallel sweeps from
    the same experiment directory.  If that changes, append a 4-char
    random hex (e.g. `-a8f3`).
-4. **Smoke runs use a `smoke-` prefix** on the mode segment:
-   `smoke-eval`, `smoke-sft`.  This lets `ls artifacts/smoke-*` or
-   `rm -rf artifacts/smoke-*` target all smoke runs without touching
+4. **Smoke runs live under `artifacts/smoke/`**, not `artifacts/runs/`.
+   Use a `smoke-` prefix on the mode segment (`smoke-eval`, `smoke-sft`)
+   for the directory name.  This lets `ls artifacts/smoke/` or
+   `rm -rf artifacts/smoke/` target all smoke runs without touching
    real runs.
 5. **Metadata lives in files, not the dirname.**  The directory name
    carries enough context for quick identification; full configuration
@@ -253,7 +258,6 @@ build_state_save_name
 checkpoint_save_names
 step_to_loop_position
 shuffled_train_rows_for_epoch
-max_logged_step                 # optional compatibility helper
 get_last_resumable_checkpoint
 validate_resume_contract
 resolve_resume_state
@@ -282,7 +286,6 @@ extract_api_path
 build_state_save_name
 checkpoint_save_names
 step_to_loop_position
-max_logged_step                 # optional compatibility helper
 get_last_resumable_checkpoint
 validate_resume_contract
 resolve_resume_state
@@ -353,7 +356,7 @@ The template is the naming spec. Use the same names in every experiment:
 - `load_local_env(path)`
 - `create_service_client(*, timeout)`
 - `is_sampler_model_path(model_ref)` — recognizes both `tinker://` and `mint://` sampler-weight URIs
-- `create_sampling_client(service_client, base_model)`
+- `create_sampling_client(service_client, base_model)` — async-only sampling-client helper; expects `create_sampling_client_async(...)` on the installed runtime
 - `resolve_api_result(value)` / `resolve_api_result_async(value)`
 - `cached_tokenizer_dir(model_name)` / `get_tokenizer(client, model_name)`
 - `load_jsonl(path)` / `load_existing_jsonl(path)` / `load_records(path)` — `load_existing_jsonl(path)` returns `[]` for a missing or empty file before delegating to `load_jsonl(path)`
@@ -370,27 +373,38 @@ The template is the naming spec. Use the same names in every experiment:
 - `parse_eval_data_arg(raw)` — parse comma-separated `name:path` eval specs
 - `extract_row_id(row, *, fallback)`
 - `audit_overlap(train_ids, eval_ids)`
-- `build_generation_prompt_tokens(tokenizer, messages)`
+- `build_generation_prompt_tokens(tokenizer, messages)` — tokenize messages into a generation prompt via `apply_chat_template` with a plain-text fallback (Path A render); see `scaffolds/README.md` → *Render Paths* for the decision rule
+- `render_messages_as_text(messages)` — plain-text fallback renderer (`role:\ncontent` format); used only when `apply_chat_template` is unavailable or for dry-run character-count statistics
+- `build_chat_renderer(tokenizer, base_model)` — construct a `tinker_cookbook` renderer for multi-turn agent SFT (Path B render); returns `(renderer_name, renderer)` and requires `tinker_cookbook` as a dependency
 - `sample_assistant_text(sampler, tokenizer, messages, args)` when the helper returns a decoded string
-- `sample_assistant_message(sampler, tokenizer, messages, args)` when the helper returns a structured assistant message first
+- `sample_assistant_message(sampler, tokenizer, messages, args)` when the helper returns a structured assistant message first; sampling helpers assume `sample_async(...)` rather than sync sampling fallbacks
 - `collect_run_artifacts(log_path, *, include_append_streams)` — build the current `run.json` artifact index from files already present under `log_path`
 - `write_outputs(log_path, *, args, eval_examples, predictions, metrics, extra_payload, include_existing_artifacts=True)`
 - `TeeStream` — class that mirrors writes to multiple streams (stdout + console.log file)
-- `prepare_run_dir(log_path)` — create run directory; symlink `artifacts/runs/latest` → run_dir for smoke runs only (name contains `smoke`)
+- `prepare_run_dir(log_path)` — create run directory; symlink `artifacts/smoke/latest` → run_dir for smoke runs only (name contains `smoke`)
 - `write_run_metadata(log_path, args, *, status, started_at, ended_at, error)` — two-phase run.json: `status:"running"` at start, `status:"completed"/"failed"` at end
-- `main_async()` / `main()`
+- `main_async()` / `main()` — `main_async` is the recommended async entrypoint called by `main()` via `asyncio.run()`; experiments that keep the entire flow synchronous may use `main()` directly without `main_async`
 
 Prefer names that match the returned layer:
 
-- use `sample_assistant_text(...)` for simple prompt -> decoded-text eval loops such as the baseline template
-- use `sample_assistant_message(...)` when the sampler path is message-first and `assistant_text` is extracted later from the message content
+- use `sample_assistant_text(sampler, tokenizer, messages, args)` for simple prompt → decoded-text eval loops such as the baseline template; returns `str`
+- use `sample_assistant_message(sampler, tokenizer, messages, args)` when the sampler path is message-first and `assistant_text` is extracted later from the message content; returns `dict[str, str]`
+- extra keyword args (e.g. `sampler_factory`, `log_label` in research-grade experiments) are allowed but the positional signature `(sampler, tokenizer, messages, args)` stays stable
+
+Grading equivalents across algorithms:
+
+- **SFT**: `grade_assistant_text(assistant_text, row)` — score a single generation against ground truth
+- **DPO**: pairwise scoring replaces single-generation grading; `run_eval(...)` owns the chosen-vs-rejected comparison (see accepted adapter variants above)
+- **GRPO**: `reward_from_response(response, gold_answer)` — per-response reward function; returns `(reward, extracted_answer, correct, format_valid)`. This is the RL equivalent of `grade_assistant_text`
 
 ## Capability-specific names
 
 Add these only when the experiment enables the matching capability.
 
 **SFT** (see `scaffolds/profiles/sft.md`):
-- `build_supervised_datum(tokenizer, prompt_tokens, assistant_text)` — shared response-only-loss datum constructor; benchmark-specific row/message rendering belongs in a differently named local wrapper such as `build_supervised_row_datum(...)`
+- `build_supervised_row_datum(tokenizer, row, ...)` — standard row→datum adapter; takes a train row and returns a `types.Datum` ready for `forward_backward(..., loss_fn="cross_entropy")`. Internally calls `build_eval_messages(row)` or equivalent to get messages, then delegates to `build_supervised_datum` (Path A) or `conversation_to_datum` (Path B). Signature may extend with extra args (e.g. `task_type` in fingpt, `renderer` in vitabench) but the name stays stable across SFT experiments.
+- `build_supervised_datum(tokenizer, prompt_tokens, assistant_text)` — shared response-only-loss datum constructor for Path A (single-turn); the low-level building block called by `build_supervised_row_datum`
+- `conversation_to_datum(messages, renderer, max_length, train_on_what)` — Path B datum constructor from `tinker_cookbook.supervised.data`; handles multi-turn loss masking via the renderer's `build_supervised_example`; use only when the experiment depends on `tinker_cookbook` renderers
 - `create_training_client(service_client, args, *, resume_state_path)` — the `resume_state_path` keyword is the auto-resume handle discovered by `get_last_resumable_checkpoint(...)`; when it is `None`, the client optionally falls back to weights-only `--load-checkpoint-path`
 - `load_training_state(training_client, state_path)` — shared weights-only restore helper used by `create_training_client(...)` for `--load-checkpoint-path`
 - `load_training_state_with_optimizer(training_client, state_path)` — shared optimizer-state restore helper used by `create_training_client(...)` for automatic same-run resume
@@ -412,6 +426,8 @@ Add these only when the experiment enables the matching capability.
 - `PERIODIC_EVAL_SAMPLE_COUNT` — number of prediction samples to include in each `eval/periodic.jsonl` row
 
 **DPO** (see `scaffolds/profiles/dpo.md`):
+- `build_pair_payload(tokenizer, row, *, max_length)` — standard row→datum adapter for DPO; takes a train row with `messages`, `chosen`, and `rejected` fields and returns a dict with `chosen_datum`, `rejected_datum`, `chosen_input`, `rejected_input`, and token counts. This is the DPO equivalent of SFT's `build_supervised_row_datum`. Internally calls `build_preference_datum` for each side.
+- `build_preference_datum(tokenizer, messages, completion, *, max_length)` — build one response-only-loss datum for a chosen or rejected continuation and return the full model input alongside it
 - `create_training_client(service_client, args, *, resume_state_path)` — shared with SFT; same automatic same-run resume handle and weights-only fallback to `--load-checkpoint-path`
 - `load_training_state(training_client, state_path)` — shared with SFT; weights-only restore helper
 - `load_training_state_with_optimizer(training_client, state_path)` — shared with SFT; optimizer-state restore helper for automatic same-run resume
@@ -430,8 +446,6 @@ Add these only when the experiment enables the matching capability.
 - `step_to_loop_position(step, *, n_batches, num_epochs)` — shared with SFT; map a completed optim step count to the next `(epoch_idx, batch_idx)` loop position
 - `reset_dpo_append_streams(run_dir, *, resume_checkpoint=None, include_periodic_eval=True, include_checkpoints=True, include_train_metrics=True, include_batch_trace=True)` — DPO variant of the SFT append-stream reset helper; on fresh runs, truncate/create the enabled `eval/periodic.jsonl`, `train/checkpoints.jsonl`, `train/metrics.jsonl`, and optional `train/batches.jsonl`, and remove disabled leftovers from an older run in the same directory
 - `build_epoch_batches(rows, *, batch_size, allow_partial_batch, batch_group_key, seed)` — DPO batch constructor that can spread repeated prompts or group IDs across batches
-- `build_preference_datum(tokenizer, messages, completion, *, max_length)` — build one response-only-loss datum for a chosen or rejected continuation and return the full model input alongside it
-- `build_pair_payload(tokenizer, row, *, max_length)` — package chosen + rejected datums, model inputs, and token counts for one preference pair
 - `score_reference_pair_payloads(ref_logprob_seqs, pair_payloads)` — reduce reference-model token logprobs into one chosen and one rejected sequence score per pair
 - `compute_dpo_loss(chosen_logprobs, rejected_logprobs, chosen_ref_logprobs, rejected_ref_logprobs, dpo_beta)` — return `(loss, metrics)` where metrics typically include `dpo_loss`, `accuracy`, `margin`, `chosen_reward`, and `rejected_reward`
 - `build_dpo_batch_trace_record(batch_rows, *, limit=DEFAULT_BATCH_PAIR_RECORD_LIMIT)` — optional bounded pair-preview lineage record for `train/batches.jsonl`
@@ -452,6 +466,9 @@ Add these only when the experiment enables the matching capability.
 - **`ANALYSIS_MANIFEST path=…`** — optional; if an experiment adopts this token when writing `analysis_manifest.json`, update `AGENTS.md`, `scaffolds/README.md`, and skills in the same commit.
 
 **GRPO** (see `scaffolds/profiles/grpo.md`):
+
+GRPO has no single synchronous row→datum adapter like SFT's `build_supervised_row_datum` or DPO's `build_pair_payload`. The flow is: row → rollout prompt (reuses `build_eval_messages(row)`) → async sampling → reward scoring → advantage computation → datum construction. This multi-step async pipeline is owned by `grpo_train_loop` and experiment-specific helpers below.
+
 - `async grpo_train_loop(service_client, training_client, tokenizer, train_rows, eval_rows, args, output_dir, *, resume_checkpoint=None)` — core RL loop: sample → score → build datums → train → log → eval → checkpoint. `resume_checkpoint` is the raw row dict returned by `get_last_resumable_checkpoint(...)`; the loop derives `start_step` from `resume_checkpoint["completed_steps"]`. `experiments/dapo-aime` maps that row into an internal `ResumeLoopState` before calling its `grpo_train_loop`; new GRPO experiments should pass the row dict directly as `resume_checkpoint`
 - `reward_from_response(response, gold_answer)` — per-response reward; returns `(reward, extracted_answer, correct, format_valid)`
 - `build_grpo_datums_from_rollout_groups(rollout_groups, tokenizer, args)` — GRPO datum construction with group advantage normalization; returns `(datums, metrics, rollout_records)`
@@ -481,6 +498,18 @@ The same applies to client creation: if GRPO needs runtime orchestration around
 the shared `create_training_client(...)` helper, add a wrapper such as
 `provision_training_client(...)` rather than changing the shared helper's
 meaning under the same name.
+
+**OPSD** (see `scaffolds/profiles/opsd.md`):
+
+OPSD (Online Policy Self-Distillation) uses single student samples scored by teacher logprobs rather than group rollouts with external reward functions. It shares `importance_sampling` loss and checkpoint/resume infrastructure with GRPO.
+
+- `async build_opsd_datum(*, student_sampling_client, teacher_sampling_client, tokenizer, row, args, sample_seed)` — async row→datum adapter; samples from student, scores with teacher logprobs, computes per-token advantages, returns `tuple[types.Datum, dict[str, Any]] | None`. This is the OPSD equivalent of GRPO's `build_grpo_datums_from_rollout_groups`
+- `build_student_messages(row)` — constructs student prompt; typically `build_eval_messages` delegates to this
+- `build_teacher_messages(row)` — constructs teacher prompt with reference solution for logprob scoring
+- `grade_math_answer(predicted, ground_truth)` — OPSD grading function; equivalent of GRPO's `reward_from_response`
+- `aggregate_eval_metrics(per_dataset_metrics)` — cross-dataset metric aggregation (e.g., AIME-only averaging)
+- Standard adapters: `normalize_eval_rows`, `normalize_train_rows`, `build_eval_messages`, `compute_eval_metrics`, `run_eval`, `run_train`, `main_async` — all present with standard names
+- Shared training infra: `create_training_client`, `save_training_state`, `save_sampler_checkpoint`, `get_last_resumable_checkpoint`, `validate_resume_contract` — same as GRPO/SFT
 
 ## Checkpoint CLI semantics
 

@@ -1,4 +1,4 @@
 interface:
   display_name: "Paper Experiment Figures"
   short_description: "Paper-ready experiment curves, bars, and figure layouts"
-  default_prompt: "Create a publication-ready experiment figure from the provided artifacts or result tables. Choose the clearest chart form, keep the metric semantics faithful, and export clean SVG and PNG outputs."
+  default_prompt: "Create a publication-ready experiment figure from the provided artifacts or result tables. If the input is a run directory, inspect the available signals quickly, choose the strongest first figure instead of over-planning, use one skill template when possible, and ask the user only when multiple plausible headline figures would lead to materially different charts."

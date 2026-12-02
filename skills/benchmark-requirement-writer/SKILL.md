@@ -8,6 +8,17 @@ argument-hint: "[benchmark-name] [optional-target-method]"
 
 Write a requirement document for a benchmark reproduction project.
 
+## Scope boundary: public benchmark vs business demand
+
+This skill is for **reproducing a public benchmark** that already has a
+leaderboard / known results to research and target. If instead you're starting
+from a **fuzzy business / customer demand** (meeting notes, private data, "make
+our assistant better") where no public benchmark or metric exists yet, use
+`demand-to-scenario` — that skill creates the scenario + benchmark from the
+demand, and (via `metric-without-ground-truth`) constructs a metric where none
+exists. Do not force a bespoke client demand through the public-benchmark
+research workflow below; it assumes a leaderboard that a custom task won't have.
+
 ## Repo-default interpretation
 
 In this repo, a benchmark request usually means "find the latest benchmark-tested method, treat that as the target method, and then choose a practical cookbook execution baseline that can be run locally and pushed toward that target effect."

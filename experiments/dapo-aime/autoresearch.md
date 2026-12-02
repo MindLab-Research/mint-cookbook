@@ -34,6 +34,52 @@ bash autoresearch.sh --group-size 8 --groups-per-batch 48
 bash autoresearch.sh --eval-only
 ```
 
+## Checked Recipe Variants
+
+The checked cookbook results in `README.md` are useful recipes, but they are not a silent change to the current wrapper defaults.
+Use them as explicit variants when you want to reproduce the measured 4B or 8B lines.
+
+### 4B 32k variant
+
+The checked 4B line keeps the `Qwen/Qwen3-4B-Instruct-2507` base model and direct-GRPO scope, but raises the rollout budget to `rl_max_tokens=32768` and requires a long-context runtime override:
+
+```text
+inference_dp=4
+max_model_len=65536
+max_num_batched_tokens=1024
+max_lora_rank=64
+```
+
+The measured run used AIME 2024 periodic eval every 5 steps and produced a clear train-side accuracy signal from step 1, with held-out AIME 2024 eval peaking at `0.7000` in the checked checkpoint sweep.
+Keep the train-side signal and held-out eval points separate when comparing checkpoints.
+
+### 8B long-context variant
+
+The checked 8B line is a scale-up recipe, not a drop-in wrapper default:
+
+```text
+base_model=Qwen/Qwen3-8B
+rank=16
+grpo_steps=240
+groups_per_batch=4
+group_size=8
+stream_minibatches_per_step=2
+max_train_prompts=64
+rl_temperature=0.7
+rl_max_tokens=31219
+eval_max_tokens=31219
+dynamic_sampling_type=none
+eval_every_steps=20
+save_every_steps=10
+tail_grace_seconds=1800
+max_concurrent_requests=32
+mint_timeout=9000
+client_create_timeout=1800
+```
+
+The final step-240 sampler confirmation was `20/30` on AIME 2024, `19/30` on AIME 2025, and `18/30` on AIME 2026 with `eval_num_samples=1`, `eval_temperature=1.0`, and `eval_top_p=0.7`.
+This recipe is more expensive and less concurrency-heavy than the default 4B wrapper, so pass these settings explicitly instead of editing `autoresearch.sh` unless the maintained default changes deliberately.
+
 ## Search signals
 
 - Primary search signal: `eval_accuracy`

@@ -148,7 +148,6 @@ INTERNAL_PATH_SURFACE_FILES = (
     REPO_ROOT / "experiments" / "lawbench" / "data" / "train" / "download_train_raw.py",
     REPO_ROOT / "experiments" / "lawbench" / "train.py",
     REPO_ROOT / "experiments" / "lawbench" / "tests" / "test_train.py",
-    REPO_ROOT / "experiments" / "lawbench" / "tests" / "repro_mint_duplicate_prompt_error.py",
 )
 RESULT_STATUS_POLICY_DOCS = {
     REPO_ROOT / "AGENTS.md": (

@@ -35,7 +35,7 @@ have the baseline eval snapshot in place (and optionally basic training) via `$n
 - User wants an existing experiment upgraded into a research-ready harness
 
 If the user only wants to create a new experiment and establish an eval baseline, use `$new-experiment`.
-If the user wants to add basic SFT, DPO, or GRPO training, they can follow `scaffolds/profiles/sft.md`, `scaffolds/profiles/dpo.md`, or `scaffolds/profiles/grpo.md` directly — that does not require this skill.
+If the user wants to add basic SFT, DPO, GRPO, or OPSD training, they can follow `scaffolds/profiles/sft.md`, `scaffolds/profiles/dpo.md`, `scaffolds/profiles/grpo.md`, or `scaffolds/profiles/opsd.md` directly — that does not require this skill.
 Use this skill when the experiment needs infrastructure **beyond** what the profiles provide.
 If the task is repo-wide reconciliation of existing shared helper drift across
 experiments, templates, profiles, and skills, use `$helper-contract-alignment`.
@@ -43,7 +43,7 @@ experiments, templates, profiles, and skills, use `$helper-contract-alignment`.
 ## Boundary with `$new-experiment` and `scaffolds/profiles`
 
 - `$new-experiment` creates the experiment directory and establishes the default readable eval snapshot (`run.json`, `console.log`, `eval/examples.jsonl`, `eval/predictions.jsonl`, `eval/metrics.json`, `METRIC` stdout, `prepare_run_dir` + smoke-only symlink per `scaffolds/README.md`)
-- `scaffolds/profiles/sft.md`, `scaffolds/profiles/dpo.md`, and `scaffolds/profiles/grpo.md` guide adding basic training; the canonical template already carries the promoted generic SFT loop plus optional cadence-driven append streams, while DPO and GRPO remain profile-driven extensions
+- `scaffolds/profiles/sft.md`, `scaffolds/profiles/dpo.md`, `scaffolds/profiles/grpo.md`, and `scaffolds/profiles/opsd.md` guide adding basic training; the canonical template already carries the promoted generic SFT loop plus optional cadence-driven append streams, while DPO, GRPO, and OPSD remain profile-driven extensions
 - `$new-experiment-plus` upgrades an experiment that already has eval (and optionally basic training) into a research-grade harness
 - Keep basic bounded async primitives in `$new-experiment`; move system-level train and eval scheduling decisions here
 - Do not create a second family of templates, baseline artifact names, or helper names here
@@ -54,7 +54,7 @@ Research upgrades still **inherit** the canonical scaffold. When you add or rena
 
 1. **`experiments/<name>/train.py` and `README.md`** — working implementation and any added logging / outputs table or subsection
 2. **`scaffolds/single_file_experiment/naming.md`** — if the helper name is promoted repo-wide
-3. **`scaffolds/profiles/sft.md`, `dpo.md`, or `grpo.md`** — if the profile sketch or default flags should match
+3. **`scaffolds/profiles/sft.md`, `dpo.md`, `grpo.md`, or `opsd.md`** — if the profile sketch or default flags should match
 4. **`scaffolds/single_file_experiment/train.py.tpl` / `README.md.tpl`** — only when the **baseline** template should mention the hook (comments or optional pattern); keep canonical artifact naming in scaffolds, and do not push benchmark-specific or high-volume research logging into the default template unless the repo explicitly promotes it
 5. **`scaffolds/README.md`** — if the baseline vs research artifact contract table changes
 6. **`$new-experiment` and `$new-experiment-plus` skills** — if the boundary wording or checklists change
@@ -68,14 +68,15 @@ The **authoritative “who owns what” matrix** (repo-neutral) is **`scaffolds/
 Keep this repo-level summary in mind when upgrading experiments:
 
 - `scaffolds/` is the source of truth for repo-wide experiment templates, profiles, naming, and the full artifact naming contract for new experiments.
+- When upgrading a reproduction that started from a paper or external repo, keep the upstream project as a semantic reference only. Do not preserve its repo structure, helper layering, wrapper stack, or notebook workflow just because that is how the original code was organized.
 - Every experiment starts eval-first from the canonical single-file scaffold, then adds training only after `--dry-run` and `--eval-only` are stable.
 - Each experiment stays self-contained under `experiments/<name>/` and should not import helpers from another experiment.
-- `train.py` remains the readable source of truth, must support `--eval-only`, should support `--dry-run` when possible, and must emit `METRIC name=value` lines.
-- `uv run train.py --eval-only --eval-data <full_eval_path>` is the canonical benchmark entrypoint; `autoresearch.sh` is the canonical automation wrapper for the current practical line around that path.
+- `train.py` remains the readable source of truth, must support `--eval-only`, should support `--dry-run` when possible, must keep `--seed` defaulting to `42`, and must emit `METRIC name=value` lines.
+- `uv run train.py --eval-only --eval-data <full_eval_path>` is the canonical benchmark entrypoint; `autoresearch.sh` is the canonical automation wrapper for the current practical line around that path and should pass `--seed 42` unless the experiment deliberately overrides it.
 - Baseline scaffold outputs should stay small and readable: `run.json` (two-phase status), `console.log` (TeeStream), and the `eval/` snapshot trio (`examples.jsonl`, `predictions.jsonl`, `metrics.json`) with `prepare_run_dir` (smoke-only symlink). The canonical generic SFT path may already add the scaffold-owned `train/metrics.jsonl`, `eval/periodic.jsonl` (with prediction samples), `train/checkpoints.jsonl`, and optional `train/batches.jsonl` family when its cadence flags are enabled. This skill starts where that promoted generic path stops: benchmark-specific logging schemas, extra streams, throughput policy, and longer-run operability.
 - The baseline scaffold README flow is `Quickstart`, `Fast contract tests`, `Live smoke tests`, `Data`, `Current results`, `References`; start `Current results` with `Status: \`placeholder\`` until a checked run exists, then switch it to `Status: \`checked\`` only when the reported run is actually checked, and let research-grade experiments extend that structure rather than replacing it with an unrelated layout.
 - Measured runs in `README.md` should keep the evidence bundle together: relevant train config, eval config, result metrics, and wall-clock timing. Eval-only baselines still count as measured runs.
-- `autoresearch.md` should stay a short wrapper protocol, not a grab bag of notes: objective, current recipe, search signals, mutable surface, frozen contract, recovery path, and stopping rules.
+- `autoresearch.md` should stay a short wrapper protocol, not a grab bag of notes: objective, current recipe, search signals, mutable surface, frozen contract, recovery path, and stopping rules. For the full asset contract (when to graduate from `results.tsv` to `autoresearch_registry.md`), the one-factor-at-a-time search loop, the within-recipe comparability caveat, and literature priors that seed a sweep, use `$autoresearch-protocol`.
 - If a reusable contract changes, update the matching templates, docs, naming specs, profiles, skills, experiment docs, and `AGENTS.md` in the same commit.
 
 ## House style for scaffold code and docs
@@ -110,6 +111,7 @@ Goal: `--output-dir` stays **self-explanatory months later**—steps, weights sn
 
 ### SFT checklist (research-grade)
 
+- [ ] **Render path:** confirm the experiment uses the correct tokenization path per `scaffolds/README.md` → *Render Paths*. Path A (`build_supervised_datum` + local `apply_chat_template`) for single-turn; Path B (`tinker_cookbook` renderer + `conversation_to_datum`) for multi-turn agent data with tool calls or thinking tokens.
 - [ ] `train/metrics.jsonl` — **append** during training; merge held-out eval scalars into the **same** step object under `test/eval_*` when periodic eval runs.
 - [ ] `train/batches.jsonl` (optional but recommended when prompt visibility matters) — one row per completed train step with `example_id`s, task / level mix, token-count summaries, and bounded prompt / assistant-text previews (the repo default is the first five rows); treat it as the SFT analogue of RL rollout traces.
 - [ ] `eval/periodic.jsonl` — append-only eval stream `{ "step": N, **metrics, "samples": [...] }` for each periodic eval; include first `PERIODIC_EVAL_SAMPLE_COUNT` prediction previews (`id`, `prediction`, `correct`, `expected`, `assistant_text`) so model output quality is observable without re-running eval.
@@ -189,6 +191,7 @@ Before upgrading an experiment, make sure it aligns with these repo sources of t
 - `scaffolds/profiles/sft.md`
 - `scaffolds/profiles/dpo.md`
 - `scaffolds/profiles/grpo.md`
+- `scaffolds/profiles/opsd.md`
 
 Upgrades should preserve the canonical section order, stable helper names, and stable output naming
 unless the contract itself is being intentionally revised in `scaffolds/`.
@@ -196,7 +199,7 @@ unless the contract itself is being intentionally revised in `scaffolds/`.
 ## Default workflow
 
 1. Decide whether the task is "upgrade an existing eval baseline" or "create a new eval baseline first, then upgrade it".
-2. If needed, first align the experiment to the canonical scaffold instead of layering upgrades onto drifted local structure.
+2. If the experiment came from an upstream paper or repo, first rewrite or realign it into the canonical cookbook scaffold instead of layering upgrades onto the upstream structure.
 3. Lock the eval contract first.
    - What data layout and file naming are canonical in the chosen baseline?
    - What are the eval outputs in this repo: mirrors, adapters, manifests, or native baseline files?
@@ -217,6 +220,8 @@ unless the contract itself is being intentionally revised in `scaffolds/`.
 8. Make long-run runs inspectable.
    - **SFT:** prefer `train/metrics.jsonl`, `eval/periodic.jsonl`, and checkpoint registries (tinker-cookbook-shaped fields) over opaque one-number summaries.
    - **RL:** prefer structured rollout logs, failure logs, checkpoint registries, eval histories, and explicit train and eval metadata.
+   - Keep a compact optimization ledger alongside the experiment work: `problem -> intervention -> evidence -> decision`. Record dead ends too, so later tuning work can reuse failures instead of repeating them.
+   - When a change is only at the data or wrapper layer, say that explicitly in the ledger. Do not let a local tuning choice silently grow into an unnecessary `train.py` refactor.
 9. Keep the experiment self-contained under `experiments/<name>/`, even when the harness becomes more structured than a minimal one-file baseline.
 
 ## Concurrency layers
@@ -239,6 +244,7 @@ Document which layer each knob controls so throughput changes do not get confuse
 - training progress tracking (progress percentage, cumulative tokens consumed)
 - structured step-level metrics in `train/metrics.jsonl` beyond just loss and lr (for SFT, mirror the fields upstream `supervised/train.py` merges before `log_metrics`)
 - console or logger lines with step timing to diagnose slow steps (LawBench defaults to every-step stdout; throttle with `--train-print-every` on long runs)
+- a short optimization memory close to the experiment, preferably in the scratch log or wrapper notes, that records what was tried, why, what evidence came back, and whether the idea stayed or was reverted
 
 ### Resume and recovery (SFT and GRPO)
 
@@ -297,6 +303,7 @@ Current runtime choices in this repo (see
 | fingpt       | mint    | same cluster plane as lawbench |
 | chat-dpo     | mint    | concrete DPO experiment; mint-native preference training and sampler-checkpoint eval |
 | dapo-aime  | mint    | RL path on MinT (`mint` SDK; same patterns as lawbench/fingpt/chat-dpo) |
+| opsd-aime  | mint    | on-policy self-distillation RL path on MinT; first-class `opsd` profile + numbered autoresearch line |
 
 ## Relationship to `$mint-api`
 

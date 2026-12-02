@@ -8,9 +8,11 @@ Use it to keep experiments self-contained, single-file runnable, and aligned to 
 - `scaffolds/` is the source of truth for repo-wide experiment templates, profiles, naming, and the full artifact naming contract for new experiments.
 - Every new experiment starts from the canonical single-file template and the eval profile.
 - Every experiment follows the same lifecycle: `--dry-run --eval-data <smoke_eval_path>` -> `--eval-only --eval-data <full_eval_path>` -> optional training.
-- `uv run train.py --eval-only --eval-data <full_eval_path>` stays the benchmark confirmation entrypoint. Standard split-layout experiments should pass `data/eval/smoke.jsonl` for local validation and `data/eval/full.jsonl` for the frozen benchmark explicitly. Multi-dataset experiments may instead use documented dataset-family eval specs, but the path still must stay explicit. `autoresearch.sh` remains the canonical automation wrapper for the current practical line, and `autoresearch.md` should explain that wrapper instead of acting as loose scratch notes.
+- Scaffolded `train.py` files expose `--seed` with default `42`; wrappers and benchmark commands pass `--seed 42` unless the experiment deliberately overrides it.
+- `uv run train.py --eval-only --eval-data <full_eval_path>` stays the benchmark confirmation entrypoint. Standard split-layout experiments should pass `data/eval/smoke.jsonl` for local validation and `data/eval/full.jsonl` for the frozen benchmark explicitly. Multi-dataset experiments may instead use documented dataset-family eval specs, but the path still must stay explicit. `autoresearch.sh` remains the canonical automation wrapper for the current practical line, `autoresearch.md` should explain that wrapper as the maintained search protocol, and an experiment may keep a tracked `autoresearch_registry.md` as the attempt index while process evidence lives under `artifacts/research/`.
 - New experiments should preserve their local data pipeline: either separate `data/eval/` and `data/train/` sides, or for multi-dataset work a documented dataset-family layout under `data/`. In both cases, keep raw snapshots when applicable, keep download or snapshot scripts plus build or adjustment scripts under `data/`, and materialize smoke before full when a cheap slice exists.
 - Experiments stay self-contained under `experiments/<name>/`; do not import helpers across experiments.
+- Concrete experiment `AGENTS.md` files should stay thin and record only experiment-local deltas, not the full shared doc-role matrix or repo-wide workflow boilerplate.
 - Baseline scaffolds write a complete eval artifact set (`eval/examples.jsonl`, `eval/predictions.jsonl`, `eval/metrics.json`); the canonical generic SFT path can also emit the shared train/eval append streams when its cadence flags are enabled, while benchmark-specific long-run logging still belongs to research-grade upgrades.
 
 ## Canonical Template
@@ -19,8 +21,9 @@ Start from one template family only:
 
 - `scaffolds/single_file_experiment/train.py.tpl` - canonical `train.py`; ships the eval path plus a generic SFT baseline distilled from `fingpt` / `lawbench` (shared CLI, explicit eval-data contract, generic `run_train`, automatic same-run resume helpers, and optional cadence-driven append streams), so supervised experiments can copy more directly and only replace task adapters or benchmark-specific training details
 - `scaffolds/single_file_experiment/README.md.tpl` - experiment README; default top-level flow now follows `experiments/fingpt/README.md`: `Quickstart`, `Fast contract tests`, `Live smoke tests`, `Data`, `Current results`, `References`. Start `Current results` with `Status: \`placeholder\`` until a checked run exists, then switch it to `Status: \`checked\`` only when the reported run is actually checked; maintained experiments later keep that line aligned with `experiments/maintained.json`. Experiment-specific benchmark contract notes, run-mode notes, checkpoint semantics, and artifact pointers should usually live as subsections inside `Quickstart` or `Data` rather than as extra top-level sections. When stable result figures exist and are checked in, embed them directly in `Current results` instead of only mentioning the file path.
-- `scaffolds/single_file_experiment/autoresearch.sh.tpl` - wrapper entrypoint; the default template shape is `SCRIPT_DIR` + named `LOG_PATH` under `artifacts/runs/` + `exec uv run train.py ... "$@" 2>&1`
-- `scaffolds/single_file_experiment/autoresearch.md.tpl` - short wrapper protocol: objective, current recipe, signals, mutable surface, frozen contract, recovery, and stopping
+- `scaffolds/single_file_experiment/autoresearch.sh.tpl` - wrapper entrypoint; the default template shape is `SCRIPT_DIR` + a single wrapper-selected `LOG_PATH` under `artifacts/runs/` + `exec uv run train.py ...`, with `--log-path` parsed specially so the wrapper keeps one run-directory source of truth. When the wrapper grows beyond a minimal eval-only command, keep flags grouped by semantics: data/output, train recipe, training-time proxy eval, final benchmark confirm, and runtime controls
+- `scaffolds/single_file_experiment/autoresearch.md.tpl` - maintained search protocol: objective, current recipe, signals, mutable surface, frozen contract, evidence ownership, recovery, and stopping
+- `scaffolds/single_file_experiment/autoresearch_registry.md.tpl` - optional tracked attempt index for maintained autoresearch lines
 - `scaffolds/single_file_experiment/pyproject.toml.tpl` - dependencies; current scaffold pin follows the checked-in MinT compatibility chain: `mindlab-toolkit` + `tinker==0.15.0` + `transformers`. The package pin is still published under `tinker==0.15.0`, but scaffold-derived code should use `mint` runtime names by default.
 - `scaffolds/single_file_experiment/env.tpl` - scaffold source for a local `.env` seed; do not treat it as a second checked-in `.env.example`
 - `scaffolds/single_file_experiment/data/sources.yaml.tpl` - data provenance
@@ -49,6 +52,7 @@ Profiles extend the template. They are documentation, not alternate template tre
 | `profiles/sft.md` | Add supervised fine-tuning after eval is stable |
 | `profiles/dpo.md` | Add pairwise preference optimization after eval is stable |
 | `profiles/grpo.md` | Add RL optimization after eval is stable |
+| `profiles/opsd.md` | Add on-policy self-distillation after eval is stable |
 
 Start from `eval.md`. Add the others only when the experiment actually needs them.
 The promoted DPO profile is documentation-first: it standardizes the shared pairwise helper and resume shape without making DPO the canonical template default.
@@ -71,8 +75,8 @@ Same-commit sync:
 
 - If you change baseline artifact names, baseline eval/train directory layout, required `run.json` keys for new scaffolds, or a promoted helper name, update the relevant templates, `naming.md`, affected profiles, any reference experiment, both skills, `experiments/README.md` if shared policy changes, and `AGENTS.md` if a hard rule changes.
 - If you change the preferred data-management workflow for new experiments, update the relevant templates, profiles, `data/sources.yaml.tpl`, both skills, `experiments/README.md`, and `AGENTS.md` together so train/eval split, raw snapshots, and build-script expectations do not drift.
-- If you change the promoted `autoresearch.sh` wrapper shape or its documented recipe conventions, update `autoresearch.sh.tpl`, `autoresearch.md.tpl`, `README.md.tpl`, the matching skills/reference docs, and any touched experiment `README.md` / `autoresearch.md` / `autoresearch.sh` in the same commit. Keep the wrapper protocol aligned: objective, current recipe, search signals, mutable surface, frozen contract, recovery path, and stopping rules.
-- If you change the default README section flow or measured-run reporting convention for new experiments, update `README.md.tpl`, the relevant profiles (`eval.md`, `sft.md`, `dpo.md`, `grpo.md`), and any skills or reference docs that repeat that guidance in the same commit.
+- If you change the promoted `autoresearch.sh` wrapper shape or its documented recipe conventions, update `autoresearch.sh.tpl`, `autoresearch.md.tpl`, `autoresearch_registry.md.tpl` when relevant, `README.md.tpl`, the matching skills/reference docs, and any touched experiment `README.md` / `autoresearch.md` / `autoresearch.sh` in the same commit. Keep the wrapper protocol aligned: objective, current recipe, search signals, mutable surface, frozen contract, evidence ownership, recovery path, and stopping rules.
+- If you change the default README section flow or measured-run reporting convention for new experiments, update `README.md.tpl`, the relevant profiles (`eval.md`, `sft.md`, `dpo.md`, `grpo.md`, `opsd.md`), and any skills or reference docs that repeat that guidance in the same commit.
 - If you promote the optional `analysis_manifest.json` / `ANALYSIS_MANIFEST` pattern repo-wide, update the research logging table here, `naming.md`, `AGENTS.md`, and the matching skills in the same commit.
 - Keep deep tinker-cookbook-specific field mapping in `skills/new-experiment-plus/references/logging.md` so this file stays repo-neutral.
 
@@ -145,6 +149,64 @@ Accepted variant: pairwise DPO eval may replace the generation-oriented `build_e
 
 Naming rule: use `assistant_message` / `assistant_text` for chat outputs, and reserve `completion` for token-level suffixes or SFT target spans where Tinker already uses prompt/completion terminology.
 
+### Render Paths: messages → tokens → loss mask
+
+The pipeline from data to trainable tokens has three layers, and the repo supports two paths through the tokenization layer:
+
+**Layer model:**
+
+```
+data row → [prompt construction] → chat messages → [tokenization] → token_ids → [loss masking] → training datum
+```
+
+**Path A: Local `apply_chat_template` (default for most experiments)**
+
+Use when the conversation is simple: single-turn user→assistant, no tool calls, no thinking tokens.
+
+```python
+# Tokenization: prefer HuggingFace chat template
+tokens = tokenizer.apply_chat_template(messages, tokenize=True, add_generation_prompt=True)
+
+# Fallback when tokenizer has no chat template:
+rendered = "\n\n".join(f"{msg['role']}:\n{msg['content']}" for msg in messages)
+tokens = tokenizer.encode(rendered + "\n\nassistant:", add_special_tokens=True)
+
+# Loss masking: manual prompt/completion boundary
+prompt_tokens = build_generation_prompt_tokens(tokenizer, messages)
+full_tokens = tokenizer.apply_chat_template([*messages, assistant_msg])
+# prompt portion weight=0, completion portion weight=1
+```
+
+Experiments using this path: `opsd-aime`, `lawbench`, `chat-dpo`.
+
+**Path B: `tinker_cookbook.renderers` (for multi-turn agent conversations)**
+
+Use when the data has tool calls, thinking tokens, multi-turn episodes, or needs per-message loss control.
+
+```python
+from tinker_cookbook.renderers import get_renderer, TrainOnWhat
+from tinker_cookbook.supervised.data import conversation_to_datum
+
+renderer = get_renderer(renderer_name, tokenizer, model_name=base_model)
+datum = conversation_to_datum(messages, renderer=renderer, max_length=max_length, train_on_what=train_on_what)
+```
+
+The renderer handles: model-specific chat template (Qwen3.5 XML tool calls, DeepSeek thinking, etc.), per-message `header`/`output` splitting for loss masking, and `TrainOnWhat` enum for fine-grained control (`LAST_ASSISTANT_MESSAGE`, `ALL_ASSISTANT_MESSAGES`, `CUSTOMIZED`, etc.).
+
+Experiments using this path: `vitabench`.
+
+**Decision rule:**
+
+| Condition | Path |
+|-----------|------|
+| Single-turn eval or SFT, no tool calls | A (local) |
+| DPO with single-assistant chosen/rejected | A (local) |
+| Multi-turn agent SFT with tool calls | B (`tinker_cookbook`) |
+| Model-specific thinking token handling needed | B (`tinker_cookbook`) |
+| Per-message granularity loss masking needed | B (`tinker_cookbook`) |
+
+Path B requires `tinker_cookbook` as a dependency in `pyproject.toml`. Path A has zero external dependencies beyond `transformers`.
+
 ### Runtime Flow
 
 `main_async` owns the high-level flow:
@@ -165,6 +227,7 @@ The canonical scaffold is distilled from the bundled experiments:
 - `experiments/lawbench` - SFT with periodic eval/checkpointing and prompt lineage
 - `experiments/dapo-aime` - GRPO runtime, checkpointing, and resume
 - `experiments/chat-dpo` - pairwise DPO with held-out preference eval and directory-driven same-run resume
+- `experiments/opsd-aime` - OPSD self-distillation with teacher logprob advantages
 
 ## Artifact And Logging Contract
 
@@ -199,9 +262,9 @@ Also emit `METRIC name=value` lines to stdout for automation.
 
 Run directory convention:
 
-- `--log-path artifacts/latest` is the scratch-pad default for quick interactive runs.
+- `--log-path` is the run-directory flag for quick interactive runs; the wrapper-selected default path should stay visible in the wrapper itself rather than being duplicated as a second public contract.
 - Formal runs should use `artifacts/runs/{mode}-{detail}-{model}-{YYYYMMDD}-{HHMMSS}`.
-- Smoke runs (directory name contains `smoke`) may also create `artifacts/runs/latest` -> run dir via `prepare_run_dir`.
+- Smoke runs go under `artifacts/smoke/` instead of `artifacts/runs/`; `prepare_run_dir` creates `artifacts/smoke/latest` -> run dir when the directory name contains `smoke`.
 - Formal runs should not create that symlink, so parallel runs do not fight over one shared pointer.
 
 Baseline naming rules:

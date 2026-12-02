@@ -1,7 +1,7 @@
-# mint-cookbook
+# <img src="docs/mint-cookbook-icon.svg" alt="" width="28" height="28" valign="middle"> mint-cookbook
 
 `mint-cookbook` is a monorepo of independent, self-contained MinT reproductions.
-Each directory under `experiments/` is a runnable work unit: enter the directory, read local `AGENTS.md`, then `PROMPT.md` when present, then `README.md` and `train.py`, run `uv sync`, and validate the local benchmark path before changing anything.
+Each directory under `experiments/` is a runnable work unit: enter the directory, read local `AGENTS.md`, then `PROMPT.md` when present, then `README.md` and `train.py`, run `uv sync`, and validate the local benchmark path before changing anything. Dependencies are installed per experiment directory; the repo root is not a shared Python project.
 
 ## What This Repo Optimizes For
 
@@ -14,11 +14,13 @@ Each directory under `experiments/` is a runnable work unit: enter the directory
 
 Default order inside one experiment:
 
-1. read local `AGENTS.md`, then `PROMPT.md` when present, then `README.md` and `train.py`
-2. `uv sync`
-3. `uv run train.py --dry-run --eval-data <smoke_eval_path>`
-4. `uv run train.py --eval-only --eval-data <full_eval_path>`
-5. only then run training or the experiment wrapper
+1. `cd experiments/<name>`
+2. read local `AGENTS.md`, then `PROMPT.md` when present, then `README.md` and `train.py`
+3. `uv sync`
+4. if the next step needs live MinT access, `cp ../../.env.example .env` and fill `MINT_*`
+5. `uv run train.py --dry-run --eval-data <smoke_eval_path>`
+6. `uv run train.py --eval-only --eval-data <full_eval_path>`
+7. only then run training or the experiment wrapper
 
 For expensive live benchmark reruns, prefer the experiment-local dry-run or single eval-only smoke path first. The full benchmark cost differs a lot across experiments, especially for `dapo-aime`, `fingpt`, and `lawbench`.
 
@@ -30,6 +32,7 @@ Repo-level docs by scope:
 - `experiments/README.md`: shared experiment contract
 - `tests/README.md`: repo-level verification entrypoint for local contract tests plus live MinT smoke scripts
 - `scaffolds/README.md`: scaffold and ownership rules
+- `AGENT_PROMPTS.md`: prompts for Codex / Claude Code style terminal agents so they can quickly follow the repo contract and get an experiment running
 - `skills/README.md`: shared skill layout plus local tool-routing guidance
 - `docs/repo-overview.md`: longer current-state repo map when you need more context
 
@@ -42,11 +45,23 @@ Do not duplicate skill contents under `.codex/` or `.claude/`; `skills/` remains
 
 ## Maintained Experiments
 
+The registry below is the source for the maintained set. The table adds the
+human-facing entrypoint and result state without duplicating experiment details.
+
+| Experiment | Benchmark entrypoint | Results |
+| --- | --- | --- |
+| `chat-dpo` | `data/eval/hhh/full.jsonl` | checked |
+| `dapo-aime` | `data/eval/aime2024.jsonl` | checked |
+| `fingpt` | `fineval:data/fingpt-fineval/test.jsonl` | checked |
+| `lawbench` | `data/eval/full.jsonl` | checked |
+| `opsd-aime` | four-split AIME/HMMT25 eval bundle | checked |
+
 <!-- maintained-experiments:start -->
-- `chat-dpo`: pairwise chat DPO with held-out preference eval
+- `chat-dpo`: pairwise chat DPO reproducing the tinker-cookbook recipe on hhh/helpsteer3/ultrafeedback with held-out preference eval
 - `dapo-aime`: direct GRPO on DAPO-Math-17k with an AIME 2024 benchmark plus AIME 2025/2026 eval manifests
 - `fingpt`: FinGPT reproduction scaffold with Fineval + sentiment eval and an SFT path
 - `lawbench`: LawBench benchmark-first scaffold with a maintained LoRA SFT line
+- `opsd-aime`: on-policy self-distillation (OPSD) on AIME 2024/2025/2026 plus an HMMT25 diagnostic split, with a numbered autoresearch line
 <!-- maintained-experiments:end -->
 
 ## Quick Start
@@ -54,6 +69,7 @@ Do not duplicate skill contents under `.codex/` or `.claude/`; `skills/` remains
 ```bash
 cd experiments/fingpt
 uv sync
+cp ../../.env.example .env  # needed before live eval/train
 uv run train.py --dry-run --task-type fineval --eval-data smoke:data/smoke_eval.jsonl
 uv run train.py --eval-only --task-type fineval --eval-data fineval:data/fingpt-fineval/test.jsonl
 ```

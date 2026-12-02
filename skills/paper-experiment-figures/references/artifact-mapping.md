@@ -11,9 +11,11 @@ Common mapping:
 - dense step log: optimization curves
 - sparse periodic eval log: benchmark-over-training curves
 - checkpoint registry: sparse markers only
-- run metadata: display labels, hyperparameters, subtitle text
+- run metadata: display labels, hyperparameters, and subtitle text only when the figure actually needs a subtitle
 
 If one figure is derived from one concrete run directory, prefer writing the exported figure files under that run's local `figures/` directory. Use a shared output directory only when the user explicitly wants a cross-run or cross-project figure bundle.
+
+Before plotting, normalize the available artifacts into one chosen template from `references/templates/` or stop with a precise missing-data note. Do not let the agent drift between multiple half-compatible payload ideas.
 
 ## 2. Prefer semantic clarity over convenience
 
@@ -47,6 +49,7 @@ When multiple runs are compared:
 - normalize labels before plotting
 - do not use raw directory names as titles
 - move long run identifiers into subtitles or captions
+- if a requested comparison needs baseline tables that are not present in the run directory, stop and ask for those exact files rather than inferring them from unrelated logs
 
 ## 5. Confidence bands and repeated runs
 

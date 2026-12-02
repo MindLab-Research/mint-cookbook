@@ -155,7 +155,7 @@ This live suite stays on tiny local slices and covers the current user-facing en
 | --- | --- | ---: | --- |
 | Fineval train | `data/fingpt-fineval/train.jsonl` | 1056 | Fineval-slice SFT |
 | Fineval eval | `data/fingpt-fineval/test.jsonl` | 265 | Fineval benchmark anchor |
-| Sentiment train | `data/fingpt-sentiment-train/train.jsonl` | 76775 | wrapper train corpus |
+| Sentiment train | `data/fingpt-sentiment-train/train.jsonl` | 76772 | wrapper train corpus |
 | Sentiment eval `FPB` | `data/benchmarks/sentiment/fpb/test.jsonl` | 1212 | held-out confirmation |
 | Sentiment eval `FiQA-SA` | `data/benchmarks/sentiment/fiqa-sa/test.jsonl` | 275 | held-out confirmation |
 | Sentiment eval `TFNS` | `data/benchmarks/sentiment/tfns/test.jsonl` | 2388 | held-out confirmation |

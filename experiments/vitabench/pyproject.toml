@@ -1,0 +1,18 @@
+[project]
+name = "vitabench"
+version = "0.1.0"
+description = "Eval-first VitaBench experiment scaffold on MinT."
+requires-python = ">=3.11"
+dependencies = [
+    "mindlab-toolkit @ git+https://github.com/MindLab-Research/mindlab-toolkit.git",
+    "tinker==0.15.0",
+    "tinker-cookbook==0.4.0",
+    "transformers>=4.50",
+    "vita @ git+https://github.com/meituan-longcat/vitabench.git",
+]
+
+[tool.uv]
+package = false
+index-url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+index-strategy = "first-index"
+python-downloads = "never"

@@ -1,0 +1,118 @@
+<!DOCTYPE html>
+<!--
+  Canonical skeleton for the experiment-html-report skill.
+  Copy this, set the title, then fill each <!-- SECTION-i --> placeholder with
+  ONE Edit per turn (see SKILL.md "Build workflow"). All CSS+JS inline; no deps.
+-->
+<html lang="zh-CN">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>EXPERIMENT · 项目速览</title>
+<style>
+  :root {
+    --bg:#0f1419; --card:#1a2029; --line:#2a3340; --txt:#e6edf3; --mut:#8b98a5;
+    --accent:#4493f8; --good:#3fb950; --warn:#d29922; --bad:#f85149; --chip:#21262d;
+  }
+  * { box-sizing:border-box; margin:0; padding:0; }
+  body { background:var(--bg); color:var(--txt); font:15px/1.65 -apple-system,"Segoe UI",
+         "PingFang SC","Microsoft YaHei",sans-serif; padding:32px 20px; }
+  .wrap { max-width:960px; margin:0 auto; }
+  h1 { font-size:24px; font-weight:700; letter-spacing:.5px; }
+  h1 .sub { display:block; font-size:14px; font-weight:400; color:var(--mut); margin-top:6px; }
+  h2 { font-size:17px; margin:30px 0 12px; padding-left:10px; border-left:3px solid var(--accent); }
+  nav.jump { font-size:13px; color:var(--mut); margin:8px 0 4px; }
+  nav.jump a { color:var(--accent); text-decoration:none; margin-right:12px; }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:10px;
+          padding:16px 18px; margin-bottom:14px; }
+  .grid { display:grid; gap:14px; }
+  .g3 { grid-template-columns:repeat(3,1fr); }
+  @media(max-width:680px){ .g3{ grid-template-columns:1fr; } }
+  .lbl { color:var(--mut); font-size:12px; text-transform:uppercase; letter-spacing:.5px; }
+  .val { font-size:15px; margin-top:2px; }
+  .big { font-size:26px; font-weight:700; color:var(--accent); }
+  table { width:100%; border-collapse:collapse; font-size:14px; }
+  th,td { text-align:left; padding:9px 10px; border-bottom:1px solid var(--line); }
+  th { color:var(--mut); font-weight:600; font-size:12px; text-transform:uppercase; }
+  th[data-sort] { cursor:pointer; user-select:none; }
+  th[data-sort]:hover { color:var(--txt); }
+  th[data-sort]::after { content:" ⇅"; opacity:.4; font-size:10px; }
+  td.num { text-align:right; font-variant-numeric:tabular-nums; }
+  tr.best { background:rgba(68,147,248,.10); }
+  tr.best td { font-weight:600; }
+  .chip { display:inline-block; padding:2px 9px; border-radius:20px; font-size:12px;
+          background:var(--chip); border:1px solid var(--line); }
+  .chip.good { color:var(--good); border-color:rgba(63,185,80,.4); }
+  .chip.warn { color:var(--warn); border-color:rgba(210,153,34,.4); }
+  .chip.bad  { color:var(--bad);  border-color:rgba(248,81,73,.4); }
+  .chip.live { color:var(--accent); border-color:rgba(68,147,248,.4); }
+  code { background:var(--chip); padding:1px 6px; border-radius:4px; font-size:13px;
+         font-family:"SF Mono",Consolas,monospace; }
+  .mut { color:var(--mut); }
+  ul { padding-left:20px; } li { margin:4px 0; }
+  .filter { font-size:13px; margin-bottom:8px; color:var(--mut); }
+  .filter input { background:var(--chip); border:1px solid var(--line); color:var(--txt);
+          border-radius:6px; padding:4px 8px; font:inherit; }
+  .stage { display:flex; gap:12px; align-items:flex-start; margin:10px 0; }
+  .stage .n { flex:0 0 56px; font-weight:700; color:var(--accent); }
+  .stage .body { flex:1; }
+  .foot { color:var(--mut); font-size:12px; margin-top:30px; text-align:center;
+          border-top:1px solid var(--line); padding-top:14px; }
+</style>
+<!-- SCRIPT-PLACEHOLDER -->
+<script>
+  // Minimal, dependency-free table utility. Page works (unsorted) without JS.
+  // Sortable: add data-sort="num"|"text" to a <th>. Tables get sorting on click.
+  // Filterable: a table with id + a <input data-filter="<tableId>"> filters rows.
+  document.addEventListener("DOMContentLoaded", function () {
+    document.querySelectorAll("table").forEach(function (tbl) {
+      const heads = tbl.querySelectorAll("th[data-sort]");
+      heads.forEach(function (th, col) {
+        // col index = position among all th in the header row
+        const idx = Array.from(th.parentNode.children).indexOf(th);
+        let asc = true;
+        th.addEventListener("click", function () {
+          const body = tbl.tBodies[0];
+          const rows = Array.from(body.rows);
+          const kind = th.getAttribute("data-sort");
+          rows.sort(function (a, b) {
+            let x = a.cells[idx].textContent.trim();
+            let y = b.cells[idx].textContent.trim();
+            if (kind === "num") {
+              const nx = parseFloat(x.replace(/[^0-9.\-]/g, ""));
+              const ny = parseFloat(y.replace(/[^0-9.\-]/g, ""));
+              return (asc ? 1 : -1) * ((isNaN(nx) ? -Infinity : nx) - (isNaN(ny) ? -Infinity : ny));
+            }
+            return (asc ? 1 : -1) * x.localeCompare(y, "zh");
+          });
+          rows.forEach(function (r) { body.appendChild(r); });
+          asc = !asc;
+        });
+      });
+    });
+    document.querySelectorAll("input[data-filter]").forEach(function (inp) {
+      const tbl = document.getElementById(inp.getAttribute("data-filter"));
+      if (!tbl) return;
+      inp.addEventListener("input", function () {
+        const q = inp.value.trim().toLowerCase();
+        Array.from(tbl.tBodies[0].rows).forEach(function (r) {
+          r.style.display = r.textContent.toLowerCase().includes(q) ? "" : "none";
+        });
+      });
+    });
+  });
+</script>
+</head>
+<body>
+<div class="wrap">
+<!-- SECTION-0 --><!-- /SECTION-0 -->
+<!-- SECTION-1 --><!-- /SECTION-1 -->
+<!-- SECTION-2 --><!-- /SECTION-2 -->
+<!-- SECTION-3 --><!-- /SECTION-3 -->
+<!-- SECTION-4 --><!-- /SECTION-4 -->
+<!-- SECTION-5 --><!-- /SECTION-5 -->
+<!-- SECTION-6 --><!-- /SECTION-6 -->
+<!-- SECTION-7 --><!-- /SECTION-7 -->
+</div>
+</body>
+</html>

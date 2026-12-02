@@ -1,0 +1,44 @@
+{
+  "maintained_experiments": [
+    {
+      "name": "chat-dpo",
+      "path": "experiments/chat-dpo",
+      "summary": "pairwise chat DPO reproducing the tinker-cookbook recipe on hhh/helpsteer3/ultrafeedback with held-out preference eval",
+      "benchmark_anchor": "data/eval/hhh/full.jsonl",
+      "wrapper_command": "bash autoresearch.sh",
+      "results_status": "checked"
+    },
+    {
+      "name": "dapo-aime",
+      "path": "experiments/dapo-aime",
+      "summary": "direct GRPO on DAPO-Math-17k with an AIME 2024 benchmark plus AIME 2025/2026 eval manifests",
+      "benchmark_anchor": "data/eval/aime2024.jsonl",
+      "wrapper_command": "bash autoresearch.sh",
+      "results_status": "checked"
+    },
+    {
+      "name": "fingpt",
+      "path": "experiments/fingpt",
+      "summary": "FinGPT reproduction scaffold with Fineval + sentiment eval and an SFT path",
+      "benchmark_anchor": "fineval:data/fingpt-fineval/test.jsonl",
+      "wrapper_command": "bash autoresearch.sh",
+      "results_status": "checked"
+    },
+    {
+      "name": "lawbench",
+      "path": "experiments/lawbench",
+      "summary": "LawBench benchmark-first scaffold with a maintained LoRA SFT line",
+      "benchmark_anchor": "data/eval/full.jsonl",
+      "wrapper_command": "bash autoresearch.sh",
+      "results_status": "checked"
+    },
+    {
+      "name": "opsd-aime",
+      "path": "experiments/opsd-aime",
+      "summary": "on-policy self-distillation (OPSD) on AIME 2024/2025/2026 plus an HMMT25 diagnostic split, with a numbered autoresearch line",
+      "benchmark_anchor": "data/eval/aime2024.jsonl,data/eval/aime2025.jsonl,data/eval/aime2026.jsonl,data/eval/hmmt25.jsonl",
+      "wrapper_command": "bash autoresearch.sh",
+      "results_status": "checked"
+    }
+  ]
+}

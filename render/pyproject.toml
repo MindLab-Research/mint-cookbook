@@ -1,0 +1,48 @@
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mint-render"
+version = "0.1.0"
+description = "MinT chat renderers for Qwen, GLM, and DeepSeek. Independent of tinker-cookbook."
+readme = "README.md"
+requires-python = ">=3.11"
+license = "Apache-2.0"
+dependencies = [
+    "tinker>=0.22.0",
+    "pydantic>=2",
+    "torch>=2.1",
+    "pillow>=9",
+]
+
+[project.optional-dependencies]
+video = [
+    "av>=12",
+    "pillow>=9",
+]
+test = [
+    "pytest>=8",
+    "numpy>=1.24",
+    "torchvision>=0.16",
+    "httpx>=0.27",
+    "transformers>=5.24",
+]
+
+[[tool.uv.index]]
+name = "pytorch-cpu"
+url = "https://download.pytorch.org/whl/cpu"
+explicit = true
+
+[tool.uv.sources]
+torch = { index = "pytorch-cpu" }
+torchvision = { index = "pytorch-cpu" }
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/mint_render"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "integration: tests that need an external reference checkout",
+]

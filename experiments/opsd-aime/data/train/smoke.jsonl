@@ -1,0 +1,2 @@
+{"id": "opsd-smoke-1", "question": "What is 2+2?", "solution": "Compute the sum directly.\nAnswer: 4", "answer": "4", "source": "opsd-aime-smoke"}
+{"id": "opsd-smoke-2", "question": "What is 3+5?", "solution": "Add the integers.\nAnswer: 8", "answer": "8", "source": "opsd-aime-smoke"}

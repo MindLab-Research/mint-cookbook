@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a small eval slice for periodic training-time LawBench evals."""
+"""Build a small balanced LawBench eval slice for proxy search or periodic eval."""
 
 from __future__ import annotations
 
@@ -22,19 +22,19 @@ def parse_args() -> argparse.Namespace:
     )
     parser.add_argument(
         "--output-eval",
-        default="data/eval/train_eval_200.jsonl",
+        default="data/eval/train_eval_1000.jsonl",
         help="Output path for the periodic training eval manifest.",
     )
     parser.add_argument(
         "--output-meta",
-        default="data/eval/train_eval_200.meta.json",
+        default="data/eval/train_eval_1000.meta.json",
         help="Output path for the periodic training eval metadata.",
     )
     parser.add_argument(
         "--rows-per-task",
         type=int,
-        default=10,
-        help="Number of rows to keep per LawBench task. Default 10 yields 200 rows across 20 tasks.",
+        default=50,
+        help="Number of rows to keep per LawBench task. Default 50 yields 1000 rows across 20 tasks.",
     )
     return parser.parse_args()
 
@@ -101,7 +101,7 @@ def build_train_eval_rows(rows: list[dict[str, Any]], rows_per_task: int) -> tup
         "task_counts": task_counts,
         "cognitive_level_counts": dict(sorted(Counter(str(row.get("cognitive_level") or "") for row in selected).items())),
         "notes": [
-            "This manifest is a small balanced periodic-eval slice for training-time LawBench evals.",
+            "This manifest is a small balanced proxy-eval slice for LawBench search and training-time evals.",
             "It keeps the first N rows per task from the full frozen eval manifest and is not a replacement for the final full benchmark eval.",
         ],
     }

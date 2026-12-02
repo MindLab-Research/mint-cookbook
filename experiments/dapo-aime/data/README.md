@@ -91,6 +91,7 @@ Notes:
 - `data/eval/smoke.jsonl` and `data/train/smoke.jsonl` are kept as tiny repo-local validation artifacts so explicit smoke validation works before the full train artifact is materialized.
 - `data/train/full.jsonl` remains the local materialized train artifact for real GRPO runs.
 - Keep root `data/` for docs and helper scripts only. Raw snapshots and JSONL artifacts belong under `data/train/` or `data/eval/`, not as top-level aliases.
+- Train/eval overlap: the train pool (`DAPO-Math-17k`) and the eval manifests (AIME 2024/2025/2026) are independent upstream corpora, so train and eval rows are disjoint by construction. Keep the two materialization pipelines separate and do not seed train rows from the AIME manifests. See `data/sources.yaml` `overlap_audit`.
 - If raw files already exist, the helper reuses them unless you pass `--force-download`.
 - If a raw file path is a symlink, the helper reuses it instead of overwriting the shared target.
 - The helper is idempotent for local materialization.

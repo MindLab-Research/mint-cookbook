@@ -1,0 +1,101 @@
+"""MinT model renderers.
+
+Importing this package registers the ``MindLab/*`` renderers. Chunk and Datum
+types come from ``tinker``. This package does not depend on ``tinker-cookbook``.
+"""
+
+from mint_render.base import (
+    ContentPart,
+    ImagePart,
+    Message,
+    ParseTermination,
+    RenderContext,
+    RenderedMessage,
+    Renderer,
+    Role,
+    TextPart,
+    ThinkingPart,
+    ToolCall,
+    ToolSpec,
+    TrainOnWhat,
+    UnparsedToolCall,
+)
+from mint_render.deepseek_v4_1 import (
+    DEEPSEEK_V4_1_FLASH_DISABLE_THINKING_RENDERER,
+    DEEPSEEK_V4_1_FLASH_RENDERER,
+    DEEPSEEK_V4_1_PRESERVE_THINKING_RENDERER,
+    DeepSeekV41FlashDisableThinkingRenderer,
+    DeepSeekV41FlashRenderer,
+)
+from mint_render.glm52 import (
+    GLM52_DISABLE_THINKING_RENDERER,
+    GLM52_HIGH_REASONING_RENDERER,
+    GLM52_RENDERER,
+    GLM52DisableThinkingRenderer,
+    GLM52Renderer,
+    GLM53_RENDERER,
+    GLM53Renderer,
+    REASONING_EFFORTS,
+)
+from mint_render.glm53_flash import (
+    GLM53_FLASH_MODEL_ID,
+    GLM53_FLASH_RENDERER,
+    GLM53FlashRenderer,
+    load_glm53_flash_image_processor,
+)
+from mint_render.qwen35 import (
+    QWEN35_RENDERER,
+    Qwen35ReasoningRenderer,
+)
+from mint_render.qwen38 import (
+    QWEN38_DISABLE_THINKING_RENDERER,
+    QWEN38_RENDERER,
+    Qwen38DisableThinkingRenderer,
+    Qwen38ReasoningRenderer,
+)
+from mint_render.registry import get_renderer, register_renderer
+from mint_render.supervised import conversation_to_datum, datum_from_model_input_weights
+
+__all__ = [
+    "ContentPart",
+    "DEEPSEEK_V4_1_FLASH_DISABLE_THINKING_RENDERER",
+    "DEEPSEEK_V4_1_FLASH_RENDERER",
+    "DEEPSEEK_V4_1_PRESERVE_THINKING_RENDERER",
+    "DeepSeekV41FlashDisableThinkingRenderer",
+    "DeepSeekV41FlashRenderer",
+    "GLM52_DISABLE_THINKING_RENDERER",
+    "GLM52_HIGH_REASONING_RENDERER",
+    "GLM52_RENDERER",
+    "GLM52DisableThinkingRenderer",
+    "GLM52Renderer",
+    "GLM53_FLASH_MODEL_ID",
+    "GLM53_FLASH_RENDERER",
+    "GLM53FlashRenderer",
+    "GLM53_RENDERER",
+    "GLM53Renderer",
+    "ImagePart",
+    "Message",
+    "ParseTermination",
+    "QWEN35_RENDERER",
+    "QWEN38_DISABLE_THINKING_RENDERER",
+    "QWEN38_RENDERER",
+    "Qwen35ReasoningRenderer",
+    "Qwen38DisableThinkingRenderer",
+    "Qwen38ReasoningRenderer",
+    "REASONING_EFFORTS",
+    "RenderContext",
+    "RenderedMessage",
+    "Renderer",
+    "Role",
+    "TextPart",
+    "ThinkingPart",
+    "ToolCall",
+    "ToolSpec",
+    "TrainOnWhat",
+    "UnparsedToolCall",
+    "conversation_to_datum",
+    "datum_from_model_input_weights",
+    "get_renderer",
+    "load_glm53_flash_image_processor",
+    "register_renderer",
+]

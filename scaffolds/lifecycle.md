@@ -23,7 +23,7 @@ Only after these are stable should the experiment add training.
 5. Run `uv run train.py --dry-run --eval-data <smoke_eval_path>` to validate data and prompt formatting without credentials.
 6. Run `uv run train.py --eval-only --eval-data <full_eval_path>` to establish the frozen benchmark baseline.
 7. Decide whether the experiment stays eval-only or adds training.
-8. If training is needed, choose exactly one extension: `scaffolds/profiles/sft.md`, `scaffolds/profiles/dpo.md`, or `scaffolds/profiles/grpo.md`.
+8. If training is needed, choose exactly one extension: `scaffolds/profiles/sft.md`, `scaffolds/profiles/dpo.md`, `scaffolds/profiles/grpo.md`, or `scaffolds/profiles/opsd.md`.
 
 ## Why This Lifecycle
 

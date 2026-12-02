@@ -6,6 +6,7 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+import importlib.util
 
 
 EXPERIMENT_DIR = Path(__file__).resolve().parents[1]
@@ -17,6 +18,15 @@ EVAL_SMOKE_PATH = EXPERIMENT_DIR / "data" / "eval" / "smoke.jsonl"
 TRAIN_EVAL_SMOKE_PATH = EXPERIMENT_DIR / "data" / "eval" / "smoke.jsonl"
 EVAL_SMOKE_TASK_IDS = ("1-2", "2-5", "2-7", "3-3", "3-4")
 SMOKE_MAX_CONCURRENT_REQUESTS = 8
+
+
+def load_train_module():
+    spec = importlib.util.spec_from_file_location("lawbench_train", EXPERIMENT_DIR / "train.py")
+    if spec is None or spec.loader is None:
+        raise RuntimeError("failed to load lawbench train.py module")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def load_live_env() -> dict[str, str]:
@@ -242,6 +252,10 @@ class LiveLawBenchFlowTest(unittest.TestCase):
             self.assertTrue(checkpoint_rows[-1]["final"])
             self.assertIn("state_path", checkpoint_rows[-1])
             self.assertIn("sampler_path", checkpoint_rows[-1])
+            self.assertEqual(run_data["eval_progress"]["completed_task_count"], self.eval_smoke_task_count)
+            self.assertEqual(run_data["eval_progress"]["completed_example_count"], self.eval_smoke_row_count)
+            self.assertEqual(run_data["eval_progress"]["total_task_count"], self.eval_smoke_task_count)
+            self.assertEqual(run_data["eval_progress"]["last_completed_task_id"], next(reversed(EVAL_SMOKE_TASK_IDS)))
             self.assertIn("eval_lawbench_avg", eval_metrics)
             self.assertEqual(len(eval_metrics.get("eval_task_metrics", {})), self.eval_smoke_task_count)
             self.assertEqual(sorted(eval_metrics.get("eval_task_metrics", {})), list(EVAL_SMOKE_TASK_IDS))
@@ -308,6 +322,10 @@ class LiveLawBenchFlowTest(unittest.TestCase):
             self.assertEqual(checkpoint_rows[0]["step"], 1)
             self.assertEqual(checkpoint_rows[1]["step"], 2)
             self.assertTrue(checkpoint_rows[-1]["final"])
+            self.assertEqual(run_data["eval_progress"]["completed_task_count"], self.eval_smoke_task_count)
+            self.assertEqual(run_data["eval_progress"]["completed_example_count"], self.eval_smoke_row_count)
+            self.assertEqual(run_data["eval_progress"]["total_task_count"], self.eval_smoke_task_count)
+            self.assertEqual(run_data["eval_progress"]["last_completed_task_id"], next(reversed(EVAL_SMOKE_TASK_IDS)))
             self.assertIn("eval_lawbench_avg", eval_metrics)
             self.assertEqual(len(eval_metrics.get("eval_task_metrics", {})), self.eval_smoke_task_count)
             self.assertEqual(sorted(eval_metrics.get("eval_task_metrics", {})), list(EVAL_SMOKE_TASK_IDS))
@@ -386,5 +404,38 @@ class LiveLawBenchFlowTest(unittest.TestCase):
             self.assertIn("eval_lawbench_avg", metrics)
             self.assertEqual(sorted(metrics.get("eval_task_metrics", {})), list(EVAL_SMOKE_TASK_IDS))
             self.assertIn("METRIC eval_lawbench_avg=", completed.stdout)
+
+
+class RuntimeRecoveryUnitTest(unittest.TestCase):
+    def test_missing_sampled_token_logprob_counts_as_runtime_unavailable(self):
+        train_module = load_train_module()
+        exc = RuntimeError(
+            "Request failed: RuntimeError: vLLM missing sampled-token logprob: "
+            "request_id=sample_123 idx=9 token_id=0"
+        )
+        self.assertTrue(train_module.is_runtime_unavailable_error(exc))
+
+
+class OfficialScorerFormattingUnitTest(unittest.TestCase):
+    def test_official_scorer_uses_cleaned_prediction_text(self):
+        train_module = load_train_module()
+        eval_rows = [
+            {
+                "task_id": "1-1",
+                "prompt": "只需直接给出法条内容",
+                "expected": "中华人民共和国民法典第一条",
+            }
+        ]
+        predictions = [
+            {
+                "task_id": "1-1",
+                "assistant_text": "  中华人民共和国民法典第一条  <|im_end|>\n\n",
+                "_raw_assistant_text": "  中华人民共和国民法典第一条  <|im_end|>\n\n",
+            }
+        ]
+        grouped = train_module.build_official_scorer_task_records(eval_rows, predictions)
+        self.assertEqual(grouped["1-1"][0]["prediction"], "中华人民共和国民法典第一条")
+
+
 if __name__ == "__main__":
     unittest.main()

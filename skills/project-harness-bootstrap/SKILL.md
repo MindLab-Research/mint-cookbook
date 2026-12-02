@@ -99,6 +99,7 @@ The details of those files should be defined in `scaffolds/`, not re-invented in
 - `train.py` must be the human-readable source of truth for training and evaluation.
 - `train.py` must support `--eval-only`.
 - `train.py` should support `--dry-run` when the experiment can validate local data and prompt formatting without credentials.
+- `train.py` must expose `--seed` with default `42` and thread it into sampling or training randomness where applicable.
 - `train.py` must print `METRIC <name>=<value>` lines.
 - Each experiment should expose one stable primary metric for benchmarking.
 - Data layout and primary metrics should align with the chosen baseline whenever possible.
@@ -113,8 +114,8 @@ Keep this repo-level summary in mind when writing or refactoring harness code:
 - `scaffolds/` is the source of truth for repo-wide experiment templates, profiles, naming, and baseline artifact contracts.
 - Every new experiment starts eval-first from the canonical single-file scaffold, then adds training only after `--dry-run` and `--eval-only` are stable.
 - Each experiment stays self-contained under `experiments/<name>/` and should not import helpers from another experiment.
-- `train.py` remains the readable source of truth, must support `--eval-only`, should support `--dry-run` when possible, and must emit `METRIC name=value` lines.
-- `uv run train.py --eval-only --eval-data <full_eval_path>` is the canonical benchmark entrypoint; `autoresearch.sh` is the canonical automation wrapper around that path.
+- `train.py` remains the readable source of truth, must support `--eval-only`, should support `--dry-run` when possible, must keep `--seed` defaulting to `42`, and must emit `METRIC name=value` lines.
+- `uv run train.py --eval-only --eval-data <full_eval_path>` is the canonical benchmark entrypoint; `autoresearch.sh` is the canonical automation wrapper around that path and should pass `--seed 42` unless the experiment deliberately overrides it.
 - Baseline scaffold outputs stay minimal but explicit: `run.json`, `console.log`, `eval/examples.jsonl`, `eval/predictions.jsonl`, and `eval/metrics.json`, unless the experiment explicitly graduates to research-grade logging.
 - If a reusable contract changes, update the matching templates, docs, naming specs, profiles, skills, experiment docs, and `AGENTS.md` in the same commit.
 

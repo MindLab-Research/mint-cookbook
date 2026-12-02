@@ -1,0 +1,45 @@
+# GPQA-Diamond provenance for gpqa_diamond_grpo.
+#
+# Train-on-test experiment: there is no official GPQA train split, so the same
+# 198 rows feed both the RL loop and the frozen benchmark eval. The two local
+# manifests are kept separate so the *roles* stay explicit and a future
+# non-overlapping split can be swapped in without re-deriving the layout.
+
+datasets:
+  gpqa_diamond:
+    upstream:
+      name: "GPQA-Diamond (Graduate-Level Google-Proof Q&A)"
+      paper: "https://arxiv.org/abs/2311.12022"
+      repository: "https://github.com/idavidrein/gpqa"
+      rows: 198
+    raw_snapshot:
+      # Canonical file carried by HLE-Hard-RL (PR #3 "feat(gpqa): add cyclic
+      # diamond benchmark training"), which is itself the GPQA-Diamond release
+      # CSV with the revision columns.
+      path: "gpqa_diamond.csv"
+      columns_used:
+        - "Question"
+        - "Correct Answer"
+        - "Incorrect Answer 1"
+        - "Incorrect Answer 2"
+        - "Incorrect Answer 3"
+        - "High-level domain"
+        - "Subdomain"
+    split_rules:
+      train: "all 198 rows, cycled by step (no official train split exists)"
+      eval: "the same 198 rows (train-on-test by design; see README.md)"
+      overlap: "intentional and total - this is an RL self-improvement loop, not supervised fine-tuning"
+    filtering: "rows with any empty required field are dropped at load time; the PR-pinned file has none"
+    deduplication: "none applied (upstream rows are unique by Record ID)"
+    materialization:
+      script: "scripts/build_local_splits.py"
+      outputs:
+        - "data/train/full.csv"
+        - "data/eval/full.csv"
+        - "data/train/smoke.csv"
+        - "data/eval/smoke.csv"
+
+smoke:
+  rows: 8
+  source: "first 8 rows of the full split, in file order"
+  purpose: "credential-free validation and fast local loops; never reportable"

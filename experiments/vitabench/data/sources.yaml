@@ -1,0 +1,97 @@
+experiment: vitabench
+eval_profile: official-vita-local-task-suite
+train_profile: agentic-chat-sft
+eval_split_rule: official VitaBench eval runs are driven by checked-in local task datasets under data/eval/<task_set>, regenerated from data/vita/domains
+train_split_rule: agentic chat/tool SFT rows live under data/train and must stay disjoint from benchmark eval task datasets
+canonical_train_artifact: data/train/delivery_only.jsonl
+canonical_eval_primary_artifacts:
+  - data/eval/delivery/full.jsonl
+  - data/eval/instore/full.jsonl
+  - data/eval/ota/full.jsonl
+canonical_eval_secondary_artifact: data/eval/cross_domain/full.jsonl
+canonical_eval_smoke_artifact: data/eval/delivery/smoke.jsonl
+canonical_eval_suite_dir: data/eval
+canonical_train_smoke_artifact: data/train/delivery_only_smoke.jsonl
+canonical_eval_raw_dir: data/vita/domains
+canonical_train_raw_dir: data/train
+eval_downloader: bash data/download_eval_data.sh
+eval_builder: local task-jsonl materialization from data/vita/domains
+train_downloader: checked-in agentic chat/tool rows
+train_builder: checked-in agentic chat/tool rows
+notes:
+  - The current SFT path consumes OpenAI-style multi-turn `messages` rows with assistant tool calls and tool responses. It is not a reportable VitaBench improvement line until a trained checkpoint is evaluated separately.
+  - The current eval path uses checked-in local task datasets for delivery, instore, ota, and cross_domain. These files are regenerated from the official VitaBench snapshots under data/vita/domains.
+  - Freeze user_llm, agent_llm, evaluator_llm, language, num_trials, max_steps, max_concurrency, enable_think, and evaluation_type per reportable run.
+  - The current maintained eval contract fixes agent_llm=Qwen/Qwen3.6-35B-A3B and user_llm=evaluator_llm=zai-org/glm-5.1 across the full VitaBench task-set suite.
+  - Prefer the single-scenario suite as the primary local benchmark line; use cross_domain as an explicit secondary eval.
+sources:
+  - name: official-vita-delivery-full
+    role: eval
+    path: data/eval/delivery/full.jsonl
+    format: jsonl
+    raw_snapshot_dir: data/vita/domains/delivery
+    downloader: bash data/download_eval_data.sh
+    builder: generated from data/vita/domains/delivery/tasks.json
+  - name: official-vita-delivery-smoke
+    role: eval
+    path: data/eval/delivery/smoke.jsonl
+    format: jsonl
+    raw_snapshot_dir: data/vita/domains/delivery
+    downloader: bash data/download_eval_data.sh
+    builder: first row of data/eval/delivery/full.jsonl
+  - name: official-vita-instore-full
+    role: eval
+    path: data/eval/instore/full.jsonl
+    format: jsonl
+    raw_snapshot_dir: data/vita/domains/instore
+    downloader: bash data/download_eval_data.sh
+    builder: generated from data/vita/domains/instore/tasks.json
+  - name: official-vita-instore-smoke
+    role: eval
+    path: data/eval/instore/smoke.jsonl
+    format: jsonl
+    raw_snapshot_dir: data/vita/domains/instore
+    downloader: bash data/download_eval_data.sh
+    builder: first row of data/eval/instore/full.jsonl
+  - name: official-vita-ota-full
+    role: eval
+    path: data/eval/ota/full.jsonl
+    format: jsonl
+    raw_snapshot_dir: data/vita/domains/ota
+    downloader: bash data/download_eval_data.sh
+    builder: generated from data/vita/domains/ota/tasks.json
+  - name: official-vita-ota-smoke
+    role: eval
+    path: data/eval/ota/smoke.jsonl
+    format: jsonl
+    raw_snapshot_dir: data/vita/domains/ota
+    downloader: bash data/download_eval_data.sh
+    builder: first row of data/eval/ota/full.jsonl
+  - name: official-vita-cross-domain-full
+    role: eval
+    path: data/eval/cross_domain/full.jsonl
+    format: jsonl
+    raw_snapshot_dir: data/vita/domains/cross_domain
+    downloader: bash data/download_eval_data.sh
+    builder: generated from data/vita/domains/cross_domain/tasks.json
+  - name: official-vita-cross-domain-smoke
+    role: eval
+    path: data/eval/cross_domain/smoke.jsonl
+    format: jsonl
+    raw_snapshot_dir: data/vita/domains/cross_domain
+    downloader: bash data/download_eval_data.sh
+    builder: first row of data/eval/cross_domain/full.jsonl
+  - name: vitabench-agentic-train-delivery-only-smoke
+    role: train
+    path: data/train/delivery_only_smoke.jsonl
+    format: jsonl
+    raw_snapshot_dir: data/train
+    downloader: derived from local delivery-only split
+    builder: extracted from checked-in agentic chat/tool rows
+  - name: vitabench-agentic-train-delivery-only-full
+    role: train
+    path: data/train/delivery_only.jsonl
+    format: jsonl
+    raw_snapshot_dir: data/train
+    downloader: derived from local delivery-only split
+    builder: extracted from checked-in agentic chat/tool rows

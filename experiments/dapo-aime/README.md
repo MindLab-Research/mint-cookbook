@@ -176,11 +176,67 @@ METRIC eval_pass_at_k=...
 
 ## Current results
 
-Status: `placeholder`
+Status: `checked`
 
-No maintained reportable run is checked in yet for this experiment.
+The checked results below are recipe variants for this experiment, not replacements for the canonical `autoresearch.sh` wrapper.
+The figures combine two different signals: solid lines are train-side metrics from `train/metrics.jsonl`, while red points are held-out AIME 2024 eval checkpoints from `eval/steps/*/metrics.json`.
+Do not read train-side accuracy as held-out benchmark accuracy.
 
-When you add one, report it against the frozen `data/eval/aime2024.jsonl` AIME 2024 benchmark and keep the evidence bundle together: train config, eval config, `eval_accuracy`, `eval_greedy_accuracy`, `eval_pass_at_k`, wall-clock timing, and the artifact directory path.
+Lightweight machine-readable summaries live in `results/dapo_aime_checked_results.json`, with the curve data in `results/dapo_aime_train_eval_curve.csv`.
+Full raw run logs are not vendored here; the checked evidence bundle is identified by the run labels in those result files.
+
+### 4B 32k GRPO Variant
+
+Run context:
+
+- data: `data/train/full.jsonl` for training, `data/eval/aime2024.jsonl` for held-out periodic eval
+- base model: `Qwen/Qwen3-4B-Instruct-2507`
+- train config: direct GRPO, `grpo_steps_target=200`, `groups_per_batch=32`, `group_size=16`, `rl_learning_rate=1e-4`, `rl_temperature=1.0`, `rl_max_tokens=32768`
+- long-context runtime override: `inference_dp=4`, `max_model_len=65536`, `max_num_batched_tokens=1024`, `max_lora_rank=64`
+- eval config: `eval_num_samples=1`, `eval_temperature=1.0`, `eval_top_p=0.7`, `eval_every_steps=5`
+- checked source runs: `4b-32k-step001-045`, `4b-32k-step046-050`, `4b-32k-step051-150`
+
+| Signal | Step range | Result |
+| --- | ---: | --- |
+| train-side accuracy raw | `1-114` | first `0.3750`, last `0.5625`, max `0.8438` |
+| train-side accuracy EMA | `1-114` | last `0.5274`, max `0.6608` |
+| AIME 2024 held-out eval | `5-150` | best `0.7000` at steps `20` and `50`; step `100` was `0.6333`; step `150` was `0.4667` |
+| AIME 2024 final-answer format success | step `150` | `0.8333` |
+| AIME 2024 avg completion tokens | step `150` | `15424.2` |
+
+![4B DAPO-AIME train and eval curve](figures/dapo-aime-4b-train-eval.png)
+
+### 8B Long-Context GRPO Variant
+
+Run context:
+
+- data: `data/train/full.jsonl` for training; `data/eval/aime2024.jsonl`, `data/eval/aime2025.jsonl`, and `data/eval/aime2026.jsonl` for final confirmation
+- base model: `Qwen/Qwen3-8B`
+- train config: direct GRPO, `rank=16`, `grpo_steps=240`, `groups_per_batch=4`, `group_size=8`, `stream_minibatches_per_step=2`, `max_train_prompts=64`
+- long-context sampling config: `rl_temperature=0.7`, `rl_max_tokens=31219`, `eval_max_tokens=31219`, no dynamic sampling filter, `tail_grace_seconds=1800`
+- eval cadence and throughput: `eval_every_steps=20`, `save_every_steps=10`, `max_concurrent_requests=32`, `mint_timeout=9000`, `client_create_timeout=1800`
+- final eval config: `eval_num_samples=1`, `eval_temperature=1.0`, `eval_top_p=0.7`
+- checked source runs: `8b-longctx-train-step001-240`, `8b-longctx-final-eval-step240`
+
+| Signal | Step range | Result |
+| --- | ---: | --- |
+| train-side accuracy raw | `1-240` | first `0.1875`, last `0.7500`, max `1.0000` |
+| train-side accuracy EMA | `1-240` | last `0.6880`, max `0.8410` |
+| AIME 2024 held-out eval | `20-240` | best `0.8333` at step `40`; step `240` was `0.6667` |
+| AIME 2024 final-answer format success | step `240` | `0.9000` |
+| AIME 2024 avg completion tokens | step `240` | `14851.1` |
+
+Final step-240 sampler confirmation:
+
+| Eval split | `eval_accuracy` | Solved | Final-answer format success | Avg completion tokens |
+| --- | ---: | ---: | ---: | ---: |
+| AIME 2024 | `0.6667` | `20/30` | `0.9000` | `14851.1` |
+| AIME 2025 | `0.6333` | `19/30` | `0.8667` | `15511.3` |
+| AIME 2026 | `0.6000` | `18/30` | `0.7667` | `14289.4` |
+
+The final multi-year eval run took `3737.2s` wall clock with `max_concurrent_requests=32`.
+
+![8B DAPO-AIME train and eval curve](figures/dapo-aime-8b-train-eval.png)
 
 ## References
 

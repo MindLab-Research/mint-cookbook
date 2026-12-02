@@ -89,6 +89,9 @@ bash autoresearch.sh
 ```
 
 `bash autoresearch.sh` is the canonical automation wrapper for the current practical line. `uv run train.py --eval-only --eval-data {{FULL_EVAL_PATH}}` remains the benchmark confirmation entrypoint. If the wrapper later becomes a train-and-eval recipe, document in both `README.md` and `autoresearch.md` which eval path is used for periodic train-time checks, which eval path is used for the final benchmark confirmation, and how a saved checkpoint should be rerun cleanly.
+When that wrapper grows beyond a minimal eval-only command, keep its flags grouped by semantics: data/output, train recipe, training-time proxy eval, final benchmark confirm, and runtime controls.
+If the experiment later keeps a maintained autoresearch line, `autoresearch.md` should own the search protocol, optional `autoresearch_registry.md` should own the tracked attempt index, and process evidence should stay under `artifacts/research/` instead of turning tracked markdown into a process diary.
+If the experiment ships a local `AGENTS.md`, keep it thin: record experiment-local benchmark anchors, commands, wrapper semantics, manifest meaning, sharp edges, and local eval or reporting discipline, but do not restate the full shared repo or scaffold doc-role matrix there.
 
 After a training run, inspect `run.json` for the saved `sampler_path` / `state_path`.
 If checkpointing is enabled (for example `--save-every N`), `train/checkpoints.jsonl` also records periodic and final checkpoint rows.
@@ -215,53 +218,9 @@ Do not leave a raw `TODO` placeholder here.
 Result-format rules:
 
 - record eval config, primary metric, artifact path, and wall-clock timing for every eval-only baseline
-- for SFT, record `num_epochs`, `batch_size`, `learning_rate`, and `rank`
-- for GRPO or other RL, record the smallest set of algorithm knobs needed to interpret the run, such as steps, group size, groups per batch, learning rate, and rank
-- for DPO or pairwise training, record `num_epochs`, `batch_size`, `learning_rate`, `dpo_beta`, and reference model when applicable
-- when reporting eval timing, record `max_concurrent_requests` and say whether timing is per-run or batch wall-clock
-- do not report smoke or fallback data as benchmark results
-
-### {{RESULT_SECTION_NAME}}
-
-Run context:
-
-- data: `{{RESULT_EVAL_PATH}}` (`{{RESULT_EVAL_ROWS}}` rows)
-- base model: `{{BASE_MODEL}}`
-- train config: {{TRAIN_CONFIG_SUMMARY}}
-- eval config: {{EVAL_CONFIG_SUMMARY}}
-
-| Run | Model or checkpoint | {{PRIMARY_METRIC}} | Wall time | Artifacts |
-| --- | --- | ---: | --- | --- |
-| base eval | `{{BASE_MODEL}}` | `{{BASE_METRIC_VALUE}}` | {{BASE_EVAL_WALL_TIME}} | `{{BASE_ARTIFACT_PATH}}` |
-| trained eval | `{{TRAINED_CHECKPOINT_REF}}` | `{{TRAINED_METRIC_VALUE}}` | {{TRAINED_EVAL_WALL_TIME}} | `{{TRAINED_ARTIFACT_PATH}}` |
-
-Delta vs base: `{{METRIC_DELTA}}`.
-
-If the experiment reports multiple benchmark slices or datasets, use one row per slice:
-
-| Dataset | Official reference | Repo base | Trained checkpoint | Delta |
-| --- | ---: | ---: | ---: | ---: |
-| `{{DATASET_1}}` | `{{OFFICIAL_1}}` | `{{BASE_1}}` | `{{TRAINED_1}}` | `{{DELTA_1}}` |
-| `{{DATASET_2}}` | `{{OFFICIAL_2}}` | `{{BASE_2}}` | `{{TRAINED_2}}` | `{{DELTA_2}}` |
-
-Timing notes:
-
-- eval-only wall time: {{EVAL_ONLY_WALL_TIME}}
-- train-and-eval total wall time: {{TRAIN_EVAL_WALL_TIME}}
-- mean train step wall time: {{MEAN_STEP_WALL_TIME}}
-- throughput, if useful: {{THROUGHPUT_NOTE}}
-- parallel vs sequential eval note: {{PARALLELISM_NOTE}}
-
-When stable result figures exist and are checked in, embed them directly in this section.
-
-Figures, if generated:
-
-![{{FIGURE_ALT_TEXT}}]({{FIGURE_PATH}})
 
 ## References
 
-- Requirement: `{{REQUIREMENT_DOC_PATH}}`
-- Paper: `{{PAPER_URL}}`
-- Benchmark or dataset: `{{BENCHMARK_OR_DATASET_URL}}`
-- Official repository: `{{OFFICIAL_REPOSITORY_URL}}`
-- Additional deviation notes, if the experiment needs them: {{DEVIATION_NOTE_1}} / {{DEVIATION_NOTE_2}}
+- Upstream paper / method line: <link or citation>
+- Upstream data corpus: <dataset id or link>
+- Local provenance: `data/sources.yaml`

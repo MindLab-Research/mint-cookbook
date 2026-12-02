@@ -1,0 +1,22 @@
+[project]
+name = "gpqa_diamond_grpo"
+version = "0.1.0"
+description = "GRPO on GPQA-Diamond with the simple-evals prompt/scorer (MinT runtime)"
+requires-python = ">=3.11"
+dependencies = [
+    # apply_chat_template renders its jinja template through this.
+    "jinja2>=3.1",
+    # Pinned to the last toolkit commit that still ships the tinker==0.15.0
+    # compatibility chain (same commit as the repo's own tests/uv.lock).
+    # Upstream HEAD (0.2.0) hard-requires tinker==0.22.0 and no longer resolves
+    # against the cookbook contract pin.
+    "mindlab-toolkit @ git+https://github.com/MindLab-Research/mindlab-toolkit.git@f0d3b21fe34a9419fe2c840036b44618e211a596",
+    "tinker==0.15.0",
+    "transformers>=4.50",
+]
+
+[tool.uv]
+package = false
+index-url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+index-strategy = "first-index"
+python-downloads = "never"

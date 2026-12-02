@@ -1,36 +1,34 @@
-# chat-dpo agent notes
+# chat-dpo Agent Notes
 
-## Read order
+This experiment is a self-contained MinT chat-preference DPO line. It reproduces the tinker-cookbook DPO recipe on the `hhh`, `helpsteer3`, and `ultrafeedback` chat-quality preference datasets.
+It is not an autoresearch line. Treat `autoresearch.sh` as the single canonical run wrapper for the current recipe, and keep `README.md` as the human-facing result record.
 
-1. `PROMPT.md`, when present
-2. `README.md`
-3. `data/README.md`
-4. `train.py`
+## Local Contract
 
-## Experiment-local truth
+- Canonical run entrypoint: `bash autoresearch.sh <hhh|helpsteer3|ultrafeedback>`
+- Training data: `data/train/<family>/full.jsonl`
+- Eval data: `data/eval/<family>/full.jsonl`
+- Base model: `Qwen/Qwen3-30B-A3B-Instruct-2507`
+- Recipe knobs: `learning_rate=1e-5`, `dpo_beta=0.1`, `batch_size=256`, `num_epochs=1`, `max_steps=0`, `rank=32`, `max_length=8192`, `lr_schedule=linear`
+- Cadence knobs: `save_every=20`, `eval_every=0`
+- Runtime controls: `max_concurrent_requests=0`, `mint_timeout=600`, `drop_partial_batch`
+- Wrapper logging: explicit `--log-path` override supported; wrapper writes `run.log` and prints `RUN_DIR`
+- Checkpoint confirmation: rerun eval from a saved sampler with `uv run train.py --eval-only --eval-data data/eval/<family>/full.jsonl --base-model <sampler_path>`; `--load-checkpoint-path` is the fresh weight-only start, not the eval-confirmation path.
 
-- The benchmark anchor is held-out pairwise preference eval on `data/eval/full.jsonl`; do not treat placeholder smoke rows as reportable results.
-- Keep `--eval-data` explicit: use `data/eval/smoke.jsonl` for local `--dry-run` validation and `data/eval/full.jsonl` for held-out eval or training final eval.
-- `autoresearch.sh` is the canonical automation wrapper for the current DPO line, but it intentionally leaves `--save-every 0` and `--eval-every 0`; enable those explicitly when you want checkpoints or periodic eval inside search runs.
-- Same-run resume is directory-driven only when checkpoint rows exist in `train/checkpoints.jsonl`; rerun the same training command with the same `--log-path`.
-- `--load-checkpoint-path` is the fresh weight-only start path for a new run directory, not the default same-run resume path.
-- Use `--eval-only --eval-data data/eval/full.jsonl --base-model <sampler_path>` for clean checkpoint confirmation reruns.
-- Keep the runtime single-file and keep pairwise scoring explicit inside this experiment; do not import helpers from sibling experiments.
+## Result Reporting
 
-## Canonical commands
+- Keep measured runs in `README.md` with train config, eval config, primary metrics, wall clock, and artifact path together.
+- Maintain `Status: \`checked\`` in the result section only when the reported run is actually checked.
+- If `README.md` and wrapper behavior diverge, update them together.
 
-```bash
-cd experiments/chat-dpo
-uv sync
-uv run train.py --dry-run --eval-data data/eval/smoke.jsonl
-uv run train.py --eval-only --eval-data data/eval/full.jsonl --base-model Qwen/Qwen3-4B-Instruct-2507
-uv run python -m unittest tests.test_train
-bash autoresearch.sh
-```
+## Family Notes
 
-## Sharp edges
+- `hhh` overlaps between train/full and eval/full were audited and require explicit overlap handling.
+- `helpsteer3` also has prompt overlap and should not be treated as a trivial concat of upstream splits.
+- `ultrafeedback` is the cleanest family split-wise, but still uses the same wrapper contract for consistency.
 
-- The checked-in `data/train/full.jsonl` and `data/eval/full.jsonl` are tiny scaffold placeholders; replace them with local real pair data before treating runs as reportable.
-- Keep the split data layout literal: do not add root-level `data/*.jsonl` aliases back into this experiment.
-- Keep the held-out pairwise scoring meaning fixed: `chosen` must outscore `rejected` on the same prompt.
-- Do not rewrite the experiment into a generation-style benchmark with an external grader; this directory is intentionally pairwise-first.
+## Guardrails
+
+- Do not reintroduce `family_experiment.sh` or `tinker_recipe.sh`.
+- Do not turn this into an autoresearch protocol; keep search policy out of this file.
+- Keep `README.md` aligned with the wrapper and result status.

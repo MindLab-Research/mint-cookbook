@@ -1,48 +1,114 @@
 train_sources:
-  - name: scaffold_placeholder_train_pairs
-    type: local_jsonl
-    full_path: data/train/full.jsonl
-    smoke_path: data/train/smoke.jsonl
-    note: Tiny checked-in placeholder rows used only to validate the experiment contract; the smoke/full files may initially contain the same local rows.
+  - name: hhh
+    hf_dataset: Anthropic/hh-rlhf
+    config: default
+    split: train
+    full_path: data/train/hhh/full.jsonl
+    smoke_path: data/train/hhh/smoke.jsonl
+    note: Convert Anthropic HH-RLHF prompt/response strings with the official tinker Human/Assistant parser, keeping the final assistant turn as the completion.
+  - name: helpsteer3
+    hf_dataset: nvidia/HelpSteer3
+    config: preference
+    split: train
+    full_path: data/train/helpsteer3/full.jsonl
+    smoke_path: data/train/helpsteer3/smoke.jsonl
+    note: Map `overall_preference` onto chosen vs rejected response pairs.
+  - name: ultrafeedback
+    hf_dataset: argilla/ultrafeedback-binarized-preferences
+    config: default
+    split: train
+    full_path: data/train/ultrafeedback/full.jsonl
+    smoke_path: data/train/ultrafeedback/smoke.jsonl
+    note: Upstream has only one split; this experiment creates a deterministic holdout.
+  - name: mix
+    type: local_concat
+    members:
+      - data/train/hhh/full.jsonl
+      - data/train/helpsteer3/full.jsonl
+      - data/train/ultrafeedback/full.jsonl
+    full_path: data/train/mix/full.jsonl
+    smoke_path: data/train/mix/smoke.jsonl
+    note: Mixed-family DPO train line after removing train rows whose normalized prompt overlaps any held-out eval-family prompt.
+  - name: mock
+    type: checked_in_placeholder
+    full_path: data/train/mock/full.jsonl
+    smoke_path: data/train/mock/smoke.jsonl
+    note: Hand-written scaffold_placeholder pairs committed directly (not materialized); for credential-free dry-run/schema checks only, never reportable.
 
 eval_sources:
-  - name: scaffold_placeholder_eval_pairs
-    type: local_jsonl
-    full_path: data/eval/full.jsonl
-    smoke_path: data/eval/smoke.jsonl
-    note: Tiny checked-in held-out placeholder rows used only to validate eval-only and artifact wiring; the smoke/full files may initially contain the same local rows.
+  - name: hhh
+    hf_dataset: Anthropic/hh-rlhf
+    config: default
+    split: test
+    full_path: data/eval/hhh/full.jsonl
+    smoke_path: data/eval/hhh/smoke.jsonl
+    note: Uses the upstream held-out split directly.
+  - name: helpsteer3
+    hf_dataset: nvidia/HelpSteer3
+    config: preference
+    split: validation
+    full_path: data/eval/helpsteer3/full.jsonl
+    smoke_path: data/eval/helpsteer3/smoke.jsonl
+    note: Uses the upstream validation split directly.
+  - name: ultrafeedback
+    hf_dataset: argilla/ultrafeedback-binarized-preferences
+    config: default
+    split: train
+    full_path: data/eval/ultrafeedback/full.jsonl
+    smoke_path: data/eval/ultrafeedback/smoke.jsonl
+    note: Deterministic local holdout carved from the upstream train split after shuffle with a fixed seed.
+  - name: mock
+    type: checked_in_placeholder
+    full_path: data/eval/mock/full.jsonl
+    smoke_path: data/eval/mock/smoke.jsonl
+    note: Hand-written scaffold_placeholder pairs committed directly (not materialized); for credential-free dry-run/schema checks only, never reportable.
 
 layout:
-  default_train_path: data/train/full.jsonl
-  default_eval_path: data/eval/full.jsonl
-  bare_dry_run_eval_path: data/eval/smoke.jsonl
-  bare_eval_only_eval_path: data/eval/full.jsonl
+  train_families:
+    - data/train/hhh/full.jsonl
+    - data/train/helpsteer3/full.jsonl
+    - data/train/ultrafeedback/full.jsonl
+    - data/train/mix/full.jsonl
+    - data/train/mock/full.jsonl
+  eval_families:
+    - data/eval/hhh/full.jsonl
+    - data/eval/helpsteer3/full.jsonl
+    - data/eval/ultrafeedback/full.jsonl
+    - data/eval/mock/full.jsonl
+  default_train_path: data/train/mix/full.jsonl
+  default_eval_path: data/eval/hhh/full.jsonl
   preferred_smoke_paths:
-    - data/train/smoke.jsonl
-    - data/eval/smoke.jsonl
+    - data/eval/hhh/smoke.jsonl
+    - data/eval/helpsteer3/smoke.jsonl
+    - data/eval/ultrafeedback/smoke.jsonl
 
 labeling:
   canonical_semantics: chosen is preferred over rejected
-  compatibility_inputs:
-    - messages/chosen/rejected
-    - prompt/chosen/rejected
-    - prompt_conversation/completion_A/completion_B plus label
-    - comparison plus label
+  family_rules:
+    hhh: upstream chosen/rejected strings are already preference-ordered
+    helpsteer3: negative overall_preference means response1 wins, positive means response2 wins
+    ultrafeedback: upstream chosen_response and rejected_response are already preference-ordered
+
+split_policy:
+  ultrafeedback_local_holdout:
+    shuffle_seed: 0
+    eval_rows: 1024
+    note: Matches the official tinker local holdout pattern for datasets without a native eval split.
+  smoke_rows_per_family: 32
 
 deduplication:
   unit: prompt_fingerprint
-  note: dry-run and train/eval overlap audit compare normalized prompt-message fingerprints
+  note: dry-run and train/eval overlap audit compare normalized prompt-message fingerprints; the default mixed train file pre-filters rows that collide with any eval-family prompt
 
 overlap_audit:
   train_eval_key: prompt_fingerprint
-  failure_policy: training and eval overlap is a hard error outside dry-run
+  failure_policy: training and eval overlap is a hard error outside dry-run unless `--allow-train-eval-overlap` is set for exact upstream-split reproduction
 
 grouping:
-  default_key: group_id
+  default_key: ""
   fallback: prompt_fingerprint
-  note: repeated prompts may be spread across batches to avoid same-prompt pairs clustering in one step
+  note: exact recipe runs leave batch regrouping disabled; exploratory runs may still opt in explicitly
 
-migration_notes:
-  legacy_reference_repo: local legacy chat_dpo checkout (path intentionally omitted from checked-in provenance)
+runtime:
   repo_native_runtime: mint
   repo_native_entrypoint: experiments/chat-dpo/train.py

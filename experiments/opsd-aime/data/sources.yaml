@@ -1,0 +1,55 @@
+train:
+  smoke_path: data/train/smoke.jsonl
+  full_path: data/train/full.jsonl
+  expected_schema:
+    - id
+    - question
+    - solution
+    - answer
+    - source
+  preparation:
+    helper: data/train/prepare_train_data.py
+    upstream_dataset: siyanzhao/Openthoughts_math_30k_opsd
+    default_local_source: "<HF cache>/hub/datasets--siyanzhao--Openthoughts_math_30k_opsd/snapshots/<latest>/data/*.parquet (HF_HOME or ~/.cache/huggingface)"
+    source_label_default: siyanzhao/Openthoughts_math_30k_opsd
+    accepts:
+      question_keys: [question, problem, prompt, instruction, query, Question]
+      solution_keys: [solution, reference_solution, cot, reasoning, response, output, COT_Reason]
+      answer_keys: [answer, final_answer, target, ground_truth, Answer]
+    dedupe_default: question
+  notes:
+    - Default source is the locally cached OpenThoughts-style 30k OPSD snapshot when present.
+    - If answer is missing upstream, infer it from the final `Answer: ...` line in `solution` when possible.
+    - Rows that still lack an extractable final answer after inference are skipped because the training contract requires explicit answer ground truth.
+
+eval:
+  smoke_path: data/eval/smoke.jsonl
+  benchmark_path: data/eval/aime2024.jsonl
+  auxiliary_paths:
+    - data/eval/aime2025.jsonl
+    - data/eval/aime2026.jsonl
+    - data/eval/hmmt25.jsonl
+  periodic_proxy_path: data/eval/train_eval_30.jsonl
+  legacy_full_path: data/eval/full.jsonl
+  hmmt25_preparation:
+    helper: data/eval/materialize_hmmt25.py
+    upstream_dataset: MathArena/hmmt_feb_2025
+    default_local_source: "<HF cache>/hub/datasets--MathArena--hmmt_feb_2025/snapshots/<latest>/*.parquet (HF_HOME or ~/.cache/huggingface); falls back to load_dataset download"
+  periodic_proxy_preparation:
+    helper: data/eval/build_stable_random_third.py
+    per_year_seed:
+      aime2024: 2024
+      aime2025: 2025
+      aime2026: 2026
+    rows_per_year: 10
+  expected_schema:
+    - ID
+    - Problem
+    - Answer
+  notes:
+    - Local frozen copies of the AIME 2024, 2025, and 2026 eval manifests plus HMMT February 2025.
+    - `data/eval/full.jsonl` is kept only as a compatibility alias for the AIME 2024 manifest.
+    - `data/eval/smoke.jsonl` contains one prefix row from each AIME year.
+    - `data/eval/train_eval_30.jsonl` is the fixed periodic-eval proxy manifest: 10 rows from each year, sampled once with deterministic per-year seeds and then checked in.
+    - Final benchmark confirmation follows DeepSeek-R1-style sampling: `eval_num_samples=16`, `eval_temperature=1.0`, `eval_top_p=0.95`, `eval_top_k=-1`.
+    - `mean@16` is the headline full-AIME metric; `pass@16`, `cons@16`, `final_answer_format_success`, `eval_num_examples`, the AIME split accuracies, and `hmmt25` split metrics are companion metrics emitted by `train.py`.

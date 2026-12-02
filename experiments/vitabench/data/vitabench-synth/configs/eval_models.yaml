@@ -1,0 +1,67 @@
+# Model config for eval_sft_checkpoint.sh — eval an SFT/served model on the official
+# `delivery` benchmark with GLM-5.1 as the user simulator and evaluator.
+#
+# Mirrors the reference vitabench models.glm51_fp8_eval.yaml, trimmed to the two
+# models this workspace's eval path uses. Selected by VITA_MODEL_CONFIG_PATH
+# (set via CONFIG_PATH in scripts/eval_sft_checkpoint.sh).
+#
+# Roles:
+#   --agent-llm     -> model under test (sglang-served, OpenAI-compatible)
+#   --user-llm      -> zai-org/glm-5.1 (Novita)   kept fixed for benchmark consistency
+#   --evaluator-llm -> zai-org/glm-5.1 (Novita)   kept fixed for benchmark consistency
+#
+# Env (from .env):
+#   NOVITA_API_KEY   auth for the Novita-hosted GLM-5.1 (user + evaluator)
+#   NOVITA_BASE_URL  optional, default https://api.novita.ai/v3/openai
+#   SGLANG_BASE_URL  optional, the served agent endpoint (.../v1), default below
+
+default:
+  temperature: 0.0
+  max_input_tokens: 131072
+
+models:
+  # ── user simulator + evaluator: fixed GLM-5.1 via Novita ──
+  - name: "zai-org/glm-5.1"
+    base_url: "${NOVITA_BASE_URL:https://api.novita.ai/v3/openai}/chat/completions"
+    max_tokens: 32768
+    max_input_tokens: 131072
+    headers:
+      Accept: "*/*"
+      Content-Type: "application/json"
+      Authorization: "Bearer ${NOVITA_API_KEY:}"
+    cost_1m_token_dollar:
+      prompt_price: 1.4
+      completion_price: 4.4
+
+  # ── agent under test: SFT model served by sglang (OpenAI chat/completions) ──
+  # sglang exposes native tool calls, so no text_tool_call_adapter is needed.
+  - name: "sglang-glm-5.1-fp8"
+    base_url: "${SGLANG_BASE_URL:http://115.190.235.210:54300/v1}/chat/completions"
+    max_tokens: 32768
+    max_input_tokens: 131072
+    stream: false
+    text_tool_call_adapter: false
+    headers:
+      Accept: "*/*"
+      Content-Type: "application/json"
+    chat_template_kwargs:
+      enable_thinking: true
+    cost_1m_token_dollar:
+      prompt_price: 0
+      completion_price: 0
+
+  # delivery-synth all-reward1 SFT, PR10 (2026-05-28), H20 + sglang on :7894
+  - name: "vitabench-glm51-mixed-vita-living-tau3-v4"
+    base_url: "http://123.57.26.97:7891/v1/chat/completions"
+    max_tokens: 32768
+    max_input_tokens: 131072
+    stream: false
+    text_tool_call_adapter: false
+    headers:
+      Accept: "*/*"
+      Content-Type: "application/json"
+    chat_template_kwargs:
+      enable_thinking: true
+    cost_1m_token_dollar:
+      prompt_price: 0
+      completion_price: 0

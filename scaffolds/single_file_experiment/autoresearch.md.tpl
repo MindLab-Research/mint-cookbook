@@ -13,13 +13,42 @@ Improve `{{PRIMARY_METRIC}}` on `{{BENCHMARK_NAME}}` without redefining the benc
 The baseline scaffold starts eval-first. The default wrapper recipe is:
 
 ```bash
-LOG_PATH="artifacts/runs/eval-only-$(date +%Y%m%d-%H%M%S)"
+LOG_PATH=""
+ARGS=()
 
-exec uv run train.py \
-  --eval-only \
-  --eval-data {{FULL_EVAL_PATH}} \
-  --log-path "$LOG_PATH" \
-  "$@" 2>&1
+while (($#)); do
+  case "$1" in
+    --log-path)
+      LOG_PATH="${2:?missing value for --log-path}"
+      shift 2
+      ;;
+    --log-path=*)
+      LOG_PATH="${1#--log-path=}"
+      shift
+      ;;
+    --)
+      shift
+      ARGS+=("$@")
+      break
+      ;;
+    *)
+      ARGS+=("$1")
+      shift
+      ;;
+  esac
+done
+
+if [[ -z "$LOG_PATH" ]]; then
+  # smoke runs → artifacts/smoke/, full runs → artifacts/runs/
+  ARGS_STR="${ARGS[*]:-}"
+  if [[ "$ARGS_STR" == *smoke* ]]; then
+    LOG_PATH="artifacts/smoke/smoke-eval-only-$(date +%Y%m%d-%H%M%S)"
+  else
+    LOG_PATH="artifacts/runs/eval-only-$(date +%Y%m%d-%H%M%S)"
+  fi
+fi
+
+exec uv run train.py   --eval-only   --base-model {{BASE_MODEL}}   --eval-data {{FULL_EVAL_PATH}}   --log-path "$LOG_PATH"   --eval-max-tokens {{EVAL_MAX_TOKENS}}   --max-concurrent-requests {{MAX_CONCURRENT_REQUESTS}}   --mint-timeout {{MINT_TIMEOUT}}   --seed {{SEED}}   "${ARGS[@]}" 2>&1
 ```
 
 Run it with:
@@ -28,7 +57,7 @@ Run it with:
 bash autoresearch.sh
 ```
 
-Intentional variants should still go through CLI overrides to this wrapper.
+Intentional variants should still go through CLI overrides to this wrapper, including `--log-path`.
 
 If this experiment later promotes a train-and-eval recipe into the wrapper, replace this section with the concrete default train data, eval data, cadence, and log-path naming instead of leaving generic prose behind.
 When you do that, list the concrete wrapper fields in one stable order: base model, train data, periodic train-time eval data if any, final benchmark eval data, train config, eval config, cadence, and log path.
@@ -61,6 +90,14 @@ When you do that, list the concrete wrapper fields in one stable order: base mod
 - Fresh restart: `--load-checkpoint-path <state_path>` starts a new run from saved weights only and does not replace same-run resume.
 - Clean confirmation: `sampler_path` stays the later eval-only handle for `uv run train.py --eval-only --eval-data {{FULL_EVAL_PATH}} --base-model <sampler_path>` reruns, not for same-run resume.
 - When this experiment adopts the repo checkpoint contract, document in this file and in `README.md` which path is used for periodic train-time eval, which path is used for the final benchmark confirmation, and how to rerun a saved checkpoint cleanly. Keep the wrapper recipe, this file, and `README.md` aligned.
+
+## Evidence and bookkeeping
+
+- `autoresearch.md` owns the maintained search protocol and evidence boundary.
+- `autoresearch_registry.md`, when this experiment keeps one, owns the tracked attempt index rather than the process diary.
+- `artifacts/research/` owns run-by-run notes, probes, and local investigation summaries.
+- If the experiment keeps a progress ledger, store the main `results.tsv` at the experiment root and append one complete row only after the run is analyzed and assigned a final status; wrappers should not auto-write partial ledger rows.
+- When training exists, distinguish training-time proxy eval from final benchmark confirmation explicitly, and promote only promising checkpoints to clean `--eval-only` reruns.
 
 ## Run budget and stopping
 

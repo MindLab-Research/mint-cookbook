@@ -1,0 +1,62 @@
+#!/usr/bin/env bash
+# Guard: never let experiments/customer_service/ reach the open-source line.
+#
+# customer_service holds real client PII (meeting transcripts, call recordings,
+# POC corpora) and must stay on internal branches only. main is published
+# open-source, so any push that would place customer_service onto main (or a
+# release tag cut from main) is rejected here.
+#
+# Install (once per clone):  git config core.hooksPath .githooks
+#
+# Bypass (discouraged, only if you are certain): git push --no-verify
+set -euo pipefail
+
+PROTECTED_PREFIX="experiments/customer_service/"
+# Refs that must stay clean. Extend if more open-source branches appear.
+is_protected_ref() {
+  case "$1" in
+    refs/heads/main|refs/tags/v*) return 0 ;;
+    *) return 1 ;;
+  esac
+}
+
+z40="0000000000000000000000000000000000000000"
+violation=0
+
+# stdin: <local ref> <local sha> <remote ref> <remote sha>
+while read -r local_ref local_sha remote_ref remote_sha; do
+  [ -z "${remote_ref:-}" ] && continue
+  is_protected_ref "$remote_ref" || continue
+
+  if [ "$local_sha" = "$z40" ]; then
+    # Deleting the remote ref — nothing to scan.
+    continue
+  fi
+
+  # Determine the commit range being pushed.
+  if [ "$remote_sha" = "$z40" ]; then
+    range="$local_sha"           # new ref: scan the whole pushed tip tree
+    scan_mode="tree"
+  else
+    range="$remote_sha..$local_sha"
+    scan_mode="range"
+  fi
+
+  if [ "$scan_mode" = "tree" ]; then
+    hit=$(git ls-tree -r --name-only "$local_sha" -- "$PROTECTED_PREFIX" | head -1 || true)
+  else
+    # Any commit in the range that adds/modifies a protected path. Deletions are
+    # allowed: removing the path from the open-source line is the fix, not a leak.
+    hit=$(git diff --name-only --diff-filter=AMCR "$range" -- "$PROTECTED_PREFIX" | head -1 || true)
+  fi
+
+  if [ -n "$hit" ]; then
+    echo "✋ pre-push blocked: '$PROTECTED_PREFIX' would reach protected ref '$remote_ref'." >&2
+    echo "   First offending path: $hit" >&2
+    echo "   customer_service contains client PII and must not enter the open-source line." >&2
+    echo "   If this push is intentional and safe, re-run with --no-verify." >&2
+    violation=1
+  fi
+done
+
+exit "$violation"

@@ -14,8 +14,6 @@ ENV_PATH = EXPERIMENT_DIR / ".env"
 DEFAULT_BASE_MODEL = "Qwen/Qwen3-0.6B"
 DEFAULT_CACHE_ROOT = str(Path.home() / ".cache" / "mint-cookbook")
 DEFAULT_HF_HOME = str(Path.home() / ".cache" / "huggingface")
-
-
 def ensure_writable_dir(path: Path) -> Path | None:
     try:
         path.mkdir(parents=True, exist_ok=True)

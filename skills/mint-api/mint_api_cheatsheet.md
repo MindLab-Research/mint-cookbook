@@ -180,6 +180,7 @@ params = types.SamplingParams(
     max_tokens=16,
     temperature=0.7,        # 0.0 for greedy
     top_p=1.0,              # Optional
+    seed=42,
     stop=["\n"],            # Optional string stop sequences
     stop_token_ids=[tokenizer.eos_token_id],  # Optional token stop IDs
 )
@@ -227,6 +228,18 @@ def build_supervised_row_datum(tokenizer, row) -> types.Datum:
     prompt_tokens = tokenizer.encode(row["prompt"], add_special_tokens=True)
     return build_supervised_datum(tokenizer, prompt_tokens, row["assistant_text"])
 ```
+
+**Multi-turn agent data (Path B):** when training on multi-turn conversations with tool calls or thinking tokens, use `tinker_cookbook.renderers` instead of the local `build_supervised_datum` pattern above:
+
+```python
+from tinker_cookbook.renderers import get_renderer, TrainOnWhat
+from tinker_cookbook.supervised.data import conversation_to_datum
+
+renderer = get_renderer(renderer_name, tokenizer, model_name=base_model)
+datum = conversation_to_datum(messages, renderer=renderer, max_length=max_length, train_on_what=TrainOnWhat.ALL_ASSISTANT_MESSAGES)
+```
+
+The renderer handles model-specific chat templates, tool call serialization, and per-message loss masking. See `scaffolds/README.md` → *Render Paths* for the full decision rule.
 
 ### Training loop
 
@@ -295,6 +308,7 @@ for step in range(num_steps):
             sampling_params=types.SamplingParams(
                 max_tokens=max_tokens,
                 temperature=temperature,
+                seed=42 + step,
                 stop_token_ids=[tokenizer.eos_token_id],
             ),
         ).result()
@@ -476,6 +490,7 @@ result = sampling_client.sample(
     sampling_params=types.SamplingParams(
         max_tokens=100,
         temperature=0.7,
+        seed=42,
         stop_token_ids=[tokenizer.eos_token_id],
     ),
 ).result()
@@ -491,7 +506,7 @@ for seq in result.sequences:
 result = sampling_client.sample(
     prompt=model_input,
     num_samples=1,
-    sampling_params=types.SamplingParams(max_tokens=1),
+    sampling_params=types.SamplingParams(max_tokens=1, seed=42),
     include_prompt_logprobs=True,
 ).result()
 prompt_logprobs = result.prompt_logprobs  # [None, -9.54, -1.64, ...]
@@ -627,7 +642,7 @@ await opt_future.result_async()
 rollout_response = await sampling_client.sample_async(
     prompt=model_input,
     num_samples=1,
-    sampling_params=types.SamplingParams(max_tokens=32),
+    sampling_params=types.SamplingParams(max_tokens=32, seed=42),
 )
 ```
 

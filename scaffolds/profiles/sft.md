@@ -604,6 +604,17 @@ latest resumable `state_path` in `train/checkpoints.jsonl` automatically.
 `--load-checkpoint-path` is training-only and must be rejected when the
 current run is `--eval-only` or `--dry-run`.
 
+These flag defaults (`--rank 16`, `--learning-rate 1e-4`, `--lr-schedule
+linear`, `--num-epochs 1`) are conservative scaffold starting points, **not**
+tuned optima — pick the actual recipe through the experiment's autoresearch
+line, not by inheriting these. When tuning, seed the sweep from measured
+literature priors instead of an arbitrary grid: `$autoresearch-protocol` owns
+the one-factor-at-a-time search loop, and `skills/autoresearch-protocol/
+references/sft-priors-baseten.md` records per-lever SFT defaults with their
+uncertainty (e.g. the measured LoRA learning-rate optimum sits ~10× above this
+1e-4 default). The benchmark's own metric remains the arbiter; priors only
+narrow the grid.
+
 Prefer structured rows in `train/metrics.jsonl` and optional stdout throttled by `--train-print-every`. When prompt visibility matters, add a parallel `train/batches.jsonl` stream with one row per completed step and bounded prompt/assistant-text previews (see `build_supervised_batch_trace_record` in `naming.md`). This row is **optional per experiment**: start without it, add it when prompt lineage becomes necessary (current examples: lawbench and fingpt both implement this stream).
 
 ## Merging Periodic Eval Into The Step Record
@@ -742,6 +753,11 @@ under the same name:
 - `should_record_train_metrics_row`
 - `reset_supervised_append_streams`
 - `get_last_resumable_checkpoint`
+
+Sampling-side helper contract:
+
+- `create_sampling_client(...)` is async-only on the maintained scaffold path and expects `create_sampling_client_async(...)`
+- eval/sample helpers assume `sample_async(...)` rather than sync sampling fallbacks
 - `step_to_loop_position`
 - `validate_resume_contract`
 - `resolve_resume_state`

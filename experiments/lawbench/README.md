@@ -1,254 +1,250 @@
 # lawbench
 
 This directory is a self-contained MinT experiment for LawBench.
-It evaluates the official LawBench benchmark under one fixed local benchmark contract and keeps a maintained local execution baseline built around `Qwen/Qwen3-4B-Instruct-2507` plus LoRA SFT.
+It keeps one fixed local benchmark contract, one tracked numbered 4B LoRA SFT research lineage (`v1` -> `v28` in `autoresearch.md` / `autoresearch_registry.md`, current canonical best `v24`), and one current runnable wrapper entrypoint. Larger-model runs (30B/235B) are kept as single-shot reference experiments, not as numbered 4B versions.
 
-Current runnable scope:
+## Benchmark contract
 
-- benchmark: the full 20-task LawBench benchmark, materialized locally as `data/eval/full.jsonl`
-- base model: `Qwen/Qwen3-4B-Instruct-2507`
-- training route: LoRA SFT on the public `DISC-Law-SFT` train artifact, then final official LawBench eval
-- primary metric: `METRIC eval_lawbench_avg=...`
-- reportable data: `data/eval/full.jsonl`
+- Reportable benchmark: `data/eval/full.jsonl`
+- Maintained search proxy: `data/eval/train_eval_1000.jsonl`
+- Optional cheap prescreen: `data/eval/train_eval_200.jsonl`
+- Base model: `Qwen/Qwen3-4B-Instruct-2507`
+- Primary metric: `METRIC eval_lawbench_avg=...`
+- Canonical benchmark confirmation path:
+  - `uv run train.py --eval-only --eval-data data/eval/full.jsonl --base-model <sampler_path>`
+- Current wrapper entrypoint:
+  - `bash autoresearch.sh`
+- current wrapper contract: `Qwen3-4B-Instruct + SFT on data/train/full.jsonl + background periodic train_eval_1000 + final full eval + 120 steps`
+- `autoresearch.sh` accepts an explicit `--log-path` override; otherwise it uses the control-line default stamp-based path. The wrapper strips any duplicate `--log-path` from passthrough args before invoking `train.py`.
 
-This experiment does not claim full paper-faithful reproduction of Qzhou-Law or DISC-LawLLM. The official scorer and benchmark contract stay fixed, but the maintained runnable line is a smaller local execution baseline.
+## Qwen3-4B-Instruct + SFT comparison
+
+- family: `control_fulljsonl_v23recipe_step120`
+- train data: `data/train/full.jsonl`
+- train config: `num_epochs=1, batch_size=256, learning_rate=1e-4, rank=16, max_steps=120, lr_schedule=cosine`
+- training artifact: `artifacts/runs/sft-control-disc-lawsft-v23recipe-lr1e4-120step-search-qwen3-4b-20260508-134556`
+- selected checkpoint step: `120`
+- periodic eval on `train_eval_1000`: `0.5070`
+- original-scorer benchmark confirm artifact: `artifacts/runs/eval-full-control-disc-lawsft-v23recipe-step120-confirm-20260508-2048`
+- original-scorer `eval_lawbench_avg=0.4712` on `data/eval/full.jsonl`
+- original-scorer delta vs base model full: `+0.0085` (`0.4712 - 0.4628`)
+- original-scorer delta vs v23 checked best: `-0.0367` (`0.4712 - 0.5079`)
+- cleaned-scorer confirm artifact: `artifacts/runs/eval-full-control-disc-lawsft-v23recipe-step120-cleanedscorer-20260512-1101`
+- cleaned-scorer `eval_lawbench_avg=0.4914` on `data/eval/full.jsonl`
+- cleaned-scorer delta vs base model full: `+0.0122` (`0.4914 - 0.4793`)
+- cleaned-scorer delta vs v24 checked best: `-0.0477` (`0.4914 - 0.5391`)
+- note: this is a baseline-style control on `data/train/full.jsonl`, not a new numbered search version and not the same family as `v23_weighted_aligned_120step`
+
+- latest rerun note: the 2026-05-08 `data/train/full.jsonl` control stalled inside the wrapper before benchmark confirm; checked evidence therefore comes from the separate eval-only full confirm `artifacts/runs/eval-full-control-disc-lawsft-v23recipe-step120-confirm-20260508-2048`, with the cleaned-scorer accounting rerun materialized at `artifacts/runs/eval-full-control-disc-lawsft-v23recipe-step120-cleanedscorer-20260512-1101`
+- numbered research lineage and promotion decisions live in `autoresearch.md`, `autoresearch_registry.md`, and `results.tsv`; the current wrapper should not be read as an automatically numbered new version
+
+The official scorer under `third_party/lawbench_official/evaluation/` is part of the benchmark contract.
+`train.py` evaluates one official task at a time and aggregates the resulting task scores into:
+
+- `eval_lawbench_avg`
+- `eval_mem_avg`
+- `eval_understanding_avg`
+- `eval_application_avg`
+- `eval_abstention_rate`
 
 ## Quickstart
 
-The fastest way to reproduce the current repo-local LawBench workflow is:
+The fastest repo-local order is:
 
-1. sync the environment
-2. build or download the local eval and train artifacts
-3. run the dry-run path with `--eval-data data/eval/smoke.jsonl`
-4. run a bounded live eval-only smoke check before the full 10,000-row benchmark rerun
-5. run SFT plus final eval, or the canonical wrapper
-6. pick a saved `sampler_path` from `train/checkpoints.jsonl` and rerun `--eval-only --eval-data data/eval/full.jsonl --base-model <sampler_path>`
-
-Set up the environment and local credentials:
+1. sync the environment and set `MINT_*`
+2. run the credential-free dry-run smoke path with `--eval-data data/eval/smoke.jsonl`
+3. run a base-model `--eval-only` smoke check before the full benchmark
+4. run the wrapper (`bash autoresearch.sh`) for an SFT search run, or a manual SFT command
+5. confirm a saved sampler with `uv run train.py --eval-only --eval-data data/eval/full.jsonl --base-model <sampler_path>`
 
 ```bash
 cd experiments/lawbench
 uv sync
-cp ../../.env.example .env  # if needed
-# fill in MINT_API_KEY and MINT_BASE_URL in .env, or export them in the shell
+cp ../../.env.example .env  # if needed, then fill MINT_BASE_URL and MINT_API_KEY
+uv run train.py --dry-run --eval-data data/eval/smoke.jsonl
 ```
 
-Prepare local data:
+## Canonical commands
 
 ```bash
-uv run --no-sync data/eval/download_eval_raw.py \
-  --output-dir data/eval/raw/lawbench-official
-
-uv run --no-sync data/eval/build_eval_manifest.py \
-  --official-data-dir data/eval/raw/lawbench-official
-
-uv run --no-sync data/eval/build_eval_manifest.py \
-  --official-data-dir data/eval/raw/lawbench-official \
-  --smoke \
-  --output-eval data/eval/smoke.jsonl \
-  --output-meta data/eval/smoke.meta.json
-
-uv run --no-sync data/eval/build_train_eval_manifest.py \
-  --input-eval data/eval/full.jsonl \
-  --output-eval data/eval/train_eval_200.jsonl \
-  --output-meta data/eval/train_eval_200.meta.json
-
-uv run --no-sync data/train/download_train_raw.py \
-  --output-dir data/train/raw/disc-law-sft
-
-uv run --no-sync data/train/build_train_manifest.py \
-  --source data/train/raw/disc-law-sft/DISC-Law-SFT-Pair.jsonl \
-  --source data/train/raw/disc-law-sft/DISC-Law-SFT-Pair-QA-released.jsonl \
-  --source data/train/raw/disc-law-sft/DISC-Law-SFT-Triplet-released.jsonl \
-  --source data/train/raw/disc-law-sft/DISC-Law-SFT-Triplet-QA-released.jsonl \
-  --output-train data/train/full.jsonl \
-  --output-meta data/train/full.meta.json
-```
-
-Validate local data, prompt rendering, scorer wiring, and train/eval overlap checks without remote credentials:
-
-```bash
-uv run train.py --dry-run \
-  --eval-data data/eval/smoke.jsonl
-```
-
-For the cheapest real live eval-only confirmation, run the dedicated live smoke test first:
-
-```bash
-uv run python -m unittest tests.test_train.LiveLawBenchFlowTest.test_eval_only_live_smoke
-```
-
-Run the frozen eval-only benchmark:
-
-```bash
-uv run train.py --eval-only \
-  --eval-data data/eval/full.jsonl \
-  --base-model Qwen/Qwen3-4B-Instruct-2507 \
-  --log-path artifacts/runs/eval-qwen3-4b-$(date +%Y%m%d-%H%M%S)
-```
-
-Run training plus final eval:
-
-```bash
-uv run train.py \
-  --base-model Qwen/Qwen3-4B-Instruct-2507 \
-  --train-data data/train/full.jsonl \
-  --eval-data data/eval/full.jsonl \
-  --train-eval-data data/eval/train_eval_200.jsonl \
-  --log-path artifacts/runs/sft-1epoch-qwen3-4b-$(date +%Y%m%d-%H%M%S) \
-  --rank 16 \
-  --num-epochs 1 \
-  --batch-size 256 \
-  --learning-rate 1e-4 \
-  --lr-schedule cosine \
-  --eval-max-tokens 1024 \
-  --max-concurrent-requests 128 \
-  --eval-every 10 \
-  --save-every 10 \
-  --train-metrics-every 1 \
-  --train-print-every 1 \
-  --mint-timeout 600 \
-  --seed 42
-```
-
-Run the canonical wrapper:
-
-```bash
+cd experiments/lawbench
+uv sync
+uv run train.py --dry-run --eval-data data/eval/smoke.jsonl
+uv run train.py --eval-only --eval-data data/eval/full.jsonl --base-model Qwen/Qwen3-4B-Instruct-2507
+uv run python -m unittest tests.test_train
 bash autoresearch.sh
 ```
 
-After a training run, inspect `train/checkpoints.jsonl` to find the latest saved `sampler_path`.
-
-Evaluate a saved sampler checkpoint recorded in `train/checkpoints.jsonl`:
+Evaluate a saved sampler checkpoint:
 
 ```bash
 uv run train.py --eval-only \
   --eval-data data/eval/full.jsonl \
-  --base-model '<sampler_path>' \
-  --log-path artifacts/runs/eval-checkpoint-$(date +%Y%m%d-%H%M%S)
+  --base-model '<sampler_path>'
 ```
 
-For each reportable run, keep the evidence bundle together: `run.json`, `console.log`, `eval/metrics.json`, `eval/predictions.jsonl`, and `train/checkpoints.jsonl` when checkpoints are produced.
+## Data contract
 
-### Run modes and restore
+| Split | Path | Role |
+| --- | --- | --- |
+| eval smoke | `data/eval/smoke.jsonl` | local validation only |
+| eval full | `data/eval/full.jsonl` | final benchmark |
+| eval proxy small | `data/eval/train_eval_200.jsonl` | cheap prescreen only |
+| eval proxy large | `data/eval/train_eval_1000.jsonl` | maintained search proxy |
+| train smoke | `data/train/smoke.jsonl` | local validation only |
+| train full | `data/train/full.jsonl` | canonical train artifact |
 
-Important knobs for interpreting the current practical line:
-
-- `--train-data` defaults to `data/train/full.jsonl`; override it only when you intentionally want a different local train manifest.
-- `--train-eval-data data/eval/train_eval_200.jsonl` keeps a periodic train-time proxy slice that does not replace the final full benchmark eval.
-- `--max-concurrent-requests 128` is the per-task eval in-flight cap in the canonical wrapper.
-- `--eval-max-tokens 1024`, `--num-epochs 1`, `--batch-size 256`, `--learning-rate 1e-4`, and `--rank 16` define the maintained SFT line.
-- same-run resume is directory-driven: rerun the same training command with the same `--log-path`, and `train.py` restores the latest resumable `state_path` from `train/checkpoints.jsonl`, rebuilds the deterministic `seed:epoch` shuffle, and continues from the next batch offset instead of replaying the last completed batch.
-- `--load-checkpoint-path` is the fresh weight-only start path; it does not reuse optimizer state or the previous run's append-only logs.
-
-## Fast contract tests
-
-This experiment no longer keeps a separate credential-free contract unittest tier. Use the live smoke suite below as the maintained validation path.
-
-## Live smoke tests
-
-Default train-flow validation now uses the real MinT backend instead of mocked helpers:
-
-```bash
-uv run python -m unittest tests.test_train
-```
-
-This suite exercises the actual `uv run train.py` entrypoint families with LawBench smoke data and a live `MINT_*` connection.
-The live smoke path uses the fixed 5-task eval smoke slice and `--max-concurrent-requests 8`.
-Use this smoke path for routine live validation; reserve `data/eval/full.jsonl` for actual benchmark confirmation.
-
-Current live coverage:
-
-- `--eval-only` on the smoke eval split
-- smoke SFT train on `data/train/smoke.jsonl` plus `data/eval/smoke.jsonl`
-- interrupted same-run resume by rerunning the same training command in the same `--log-path`
-
-If you only need the bounded remote eval-only check, run the single test method instead of the whole suite:
-
-```bash
-uv run python -m unittest tests.test_train.LiveLawBenchFlowTest.test_eval_only_live_smoke
-```
-
-## Data
-
-| Split | Path | Rows | Source | Build command | Reportable use |
-| --- | --- | ---: | --- | --- | --- |
-| eval smoke | `data/eval/smoke.jsonl` | 5 | fixed 5-task scorer-compatible smoke slice | `uv run --no-sync data/eval/build_eval_manifest.py --official-data-dir data/eval/raw/lawbench-official --smoke --output-eval data/eval/smoke.jsonl --output-meta data/eval/smoke.meta.json` | validation only |
-| eval full | `data/eval/full.jsonl` | 10000 | official LawBench raw `<task_id>.json` files | `uv run --no-sync data/eval/build_eval_manifest.py --official-data-dir data/eval/raw/lawbench-official` | final benchmark |
-| train smoke | `data/train/smoke.jsonl` | 12 | checked-in smoke SFT slice | checked in | validation only |
-| train full | `data/train/full.jsonl` | 285781 | public `DISC-Law-SFT` release | `uv run --no-sync data/train/build_train_manifest.py ... --output-train data/train/full.jsonl` | training |
-| train-time eval | `data/eval/train_eval_200.jsonl` | 200 | deterministic balanced slice from `data/eval/full.jsonl` | `uv run --no-sync data/eval/build_train_eval_manifest.py --input-eval data/eval/full.jsonl --output-eval data/eval/train_eval_200.jsonl --output-meta data/eval/train_eval_200.meta.json` | periodic eval only |
-
-Eval row contract:
-
-```json
-{"example_id": "...", "task_id": "1-1", "task_name": "...", "cognitive_level": "memory|understanding|application", "prompt": "...", "expected": "..."}
-```
-
-Train row contract:
-
-```json
-{"example_id": "...", "task_name": "...", "cognitive_level": "memory|understanding|application", "prompt": "...", "assistant_text": "..."}
-```
-
-Provenance and split rules:
-
-- eval and train artifacts are separate local workflows with separate raw snapshot directories, download scripts, and build scripts
-- `data/sources.yaml` records upstream sources, split rules, raw snapshot paths, and local materialization choices
-- train/eval overlap policy: eval `example_id` values must stay disjoint from train `example_id` values, and `--dry-run` plus training startup audit that overlap explicitly
-- `data/eval/smoke.jsonl` is the repo-standard 5-row smoke eval slice: one example each from task ids `1-2`, `2-5`, `2-7`, `3-3`, and `3-4`, chosen to cover memory/understanding/application plus single-choice, extraction, generation, multi-choice, and regression scorer paths
-- smoke artifacts and `data/eval/train_eval_200.jsonl` are not reportable final benchmark results
-- benchmark-native layout exception: the upstream LawBench release is one raw `<task_id>.json` file per task, but this experiment freezes a local JSONL eval manifest before profiling
-
-### Resume versus source duplication
-
-- When you investigate repeated examples after an interrupted run, separate resume bookkeeping from train-artifact contents.
-- The same-run resume path uses the latest `state_path` plus completed-step count to recover the next epoch and batch; the smoke resume test covers this path, and the intended behavior is to continue from the next batch offset.
-- `data/train/smoke.jsonl` has 12 rows with unique `example_id` values and no exact duplicate `prompt` + `assistant_text` pairs, so it is the preferred split for fast resume debugging.
-- `data/train/full.jsonl` is intentionally not deduplicated. In the current checked-in artifact it contains 285781 unique `example_id` values but 5982 exact duplicate `prompt` + `assistant_text` groups; the largest exact-duplicate group repeats 55 times.
-- Those repeats come from preserving public `DISC-Law-SFT` source rows during materialization, not from same-run resume. If you need a deduplicated train artifact, create and document a separate build target instead of silently mutating `data/train/full.jsonl`.
-
-### Benchmark contract
-
-Primary metric:
-
-```text
-METRIC eval_lawbench_avg=...
-```
-
-Companion metrics:
-
-- `METRIC eval_mem_avg=...`
-- `METRIC eval_understanding_avg=...`
-- `METRIC eval_application_avg=...`
-- `METRIC eval_abstention_rate=...`
-
-Prompt, parser, grader, and scorer contract:
-
-- prompt shape: single-turn chat messages built from each eval row's legal prompt text
-- parser: eval artifacts keep a human-readable `prediction` with chat-template special tokens stripped, while official scoring still uses the raw sampled assistant text
-- scorer: vendored official LawBench scorer under `third_party/lawbench_official/evaluation/`, selected by `task_id`; there is no local per-example fallback scorer
-- aggregation: `eval_lawbench_avg` is the macro-average over the 20 official task scores; the cognitive-level metrics are macro-averages over their task groups; `eval_abstention_rate` is the example-count-weighted mean of official task abstention rates
-- eval ordering or batching constraint: task-id-first execution is mandatory here; `train.py` sorts by official `task_id`, evaluates one task at a time, and only batches requests within the current task using `--max-concurrent-requests`
-- official scorer runtime requirement: the experiment `pyproject.toml` includes the vendored LawBench scorer dependencies used by `train.py` (for example `rouge-chinese`, `jieba`, `cn2an`, `opencc-python-reimplemented`, and `python-Levenshtein`), so a clean `uv sync` is sufficient for the official eval path
-
-### Local deviations from upstream
-
-- model: the maintained local execution baseline is `Qwen/Qwen3-4B-Instruct-2507`, not the original paper backbones such as Qzhou-Law variants or LawLLM-7B.
-- data: train uses the public `DISC-Law-SFT` release and eval uses a frozen local JSONL manifest converted from the official raw task files.
-- training: the local route is LoRA SFT plus final official eval, with task-id-first eval and bounded train-lineage logging.
+Keep train and eval as separate local pipelines with separate raw snapshots, build scripts, and overlap checks.
+Data materialization details live in `data/README.md`.
 
 ## Current results
 
-Status: `placeholder`
+Status: `checked`
 
-No maintained reportable run is checked in yet for this experiment.
+- Canonical 4B numbered best: `v24` (cleaned-scorer accounting on the `v23` step-100 sampler), `eval_lawbench_avg=0.5391` on `data/eval/full.jsonl`, vs `0.4793` base and `0.4914` SFT control.
+- 4B numbered research line runs `v1` -> `v28`; `v25`-`v28` did not beat `v24`. Larger-model runs (30B/235B) are single-shot reference experiments, not numbered 4B versions.
+- The table below keeps the main comparison points aligned to the current benchmark contract. For the 4B rows, the cleaned-scorer values are the right comparison set against `v24`; for the 30B and 235B SFT rows, treat the runs as baseline-style reference evidence rather than numbered search versions.
 
-When you add one, keep the evidence bundle together: SFT config, final eval config, `eval_lawbench_avg`, wall-clock timing, and the artifact directory path for the corresponding benchmark confirmation run.
+## Model comparison table
 
-## References
+All rows use `data/eval/full.jsonl` and `eval_lawbench_avg` unless stated otherwise.
 
-- Requirement: `requirements/lawbench-on-mint/README.md`
-- Benchmark repo: `https://github.com/open-compass/LawBench`
-- Benchmark paper: `https://aclanthology.org/2024.emnlp-main.452/`
-- Maintained train source: `https://huggingface.co/datasets/ShengbinYue/DISC-Law-SFT`
+| Model / run | Role | Key config | `eval_lawbench_avg` | Companion metrics | Artifact |
+| --- | --- | --- | --- | --- | --- |
+| `Qwen/Qwen3-30B-A3B-Instruct-2507` | Base | `eval_only, max_concurrent_requests=32, mint_timeout=3600` | `0.5376` | `eval_mem_avg=0.5556`, `eval_understanding_avg=0.4578`, `eval_application_avg=0.6327`, `eval_abstention_rate=0.0180` | `artifacts/runs/eval-base-qwen3-30b-20260515-013000-r32` |
+| `Qwen/Qwen3-30B-A3B-Instruct-2507` | SFT control | `num_epochs=1, batch_size=256, learning_rate=1e-4, rank=16, max_steps=120, lr_schedule=cosine` | `0.5605` | `eval_mem_avg=0.5596`, `eval_understanding_avg=0.5027`, `eval_application_avg=0.6331`, `eval_abstention_rate=0.0121` | `artifacts/runs/sft-control-disc-lawsft-v23recipe-lr1e4-120step-search-qwen3-30b-20260516-013000-bs32` |
+| `Qwen/Qwen3-235B-A22B-Instruct-2507` | Base | `eval_only, max_concurrent_requests=128, mint_timeout=600` | `0.5944` | `eval_mem_avg=0.6679`, `eval_understanding_avg=0.5168`, `eval_application_avg=0.6729`, `eval_abstention_rate=0.0092` | `artifacts/runs/eval-base-qwen3-235b-20260514-235000` |
+| `Qwen/Qwen3-235B-A22B-Instruct-2507` | SFT control | `num_epochs=1, batch_size=8, learning_rate=1e-4, rank=16, max_steps=120, lr_schedule=cosine` | `0.6113` | `eval_mem_avg=0.6953`, `eval_understanding_avg=0.5404`, `eval_application_avg=0.6789`, `eval_abstention_rate=0.0081` | `artifacts/runs/sft-control-disc-lawsft-v23recipe-lr1e4-120step-search-qwen3-235b-20260517-013930-bs8-tmux` |
+| `Qwen/Qwen3-4B-Instruct-2507` | Base | `eval_only, max_concurrent_requests=128, mint_timeout=600` | `0.4793` | `eval_mem_avg=0.3773`, `eval_understanding_avg=0.4338`, `eval_application_avg=0.5615`, `eval_abstention_rate=0.0173` | `artifacts/runs/eval-base-qwen3-4b-full-cleanedscorer-20260512-1101` |
+| `Qwen/Qwen3-4B-Instruct-2507` | SFT control | `num_epochs=1, batch_size=256, learning_rate=1e-4, rank=16, max_steps=120, lr_schedule=cosine` | `0.4914` | `eval_mem_avg=0.4105`, `eval_understanding_avg=0.4622`, `eval_application_avg=0.5482`, `eval_abstention_rate=0.0187` | `artifacts/runs/eval-full-control-disc-lawsft-v23recipe-step120-cleanedscorer-20260512-1101` |
+| `Qwen/Qwen3-4B-Instruct-2507` | SFT checked best (`v10`) | `num_epochs=1, batch_size=256, learning_rate=1e-4, rank=16, max_steps=80, lr_schedule=cosine` | `0.4889` | `eval_mem_avg=0.4069`, `eval_understanding_avg=0.4969`, `eval_application_avg=0.5469`, `eval_abstention_rate=0.0134` | `artifacts/runs/eval-full-v10-step40-confirm-20260507-044221` |
+| `Qwen/Qwen3-4B-Instruct-2507` | SFT-AR checked best (`v24` cleaned scorer) | `num_epochs=1, batch_size=256, learning_rate=1e-4, rank=16, max_steps=120, lr_schedule=cosine` | `0.5391` | `eval_mem_avg=0.4172`, `eval_understanding_avg=0.5553`, `eval_application_avg=0.5493`, `eval_abstention_rate=0.0135` | `artifacts/runs/eval-full-v24-step100-cleanedscorer-confirm-20260512-1101` |
+
+Short note on `v24`:
+
+- `v24` is a cookbook evaluation bugfix version, not a new training run.
+- Before opening a fresh `v24` recipe, an autoresearch scorer audit found that the LawBench official scorer path was consuming raw `assistant_text` instead of cleaned final-answer text.
+- Re-scoring the existing `v23` full-confirm predictions under the fixed path moved the same checkpoint from `0.5079` to `0.5391` on `data/eval/full.jsonl`.
+- The detailed evidence bundle is `artifacts/research/investigation_v24_cleaned_scorer_bugfix_20260511.md` plus `artifacts/research/cleaned_scorer_recompute_20260510.json`.
+
+Short note on `v25`:
+
+- `v25` is the merged legal-consultation-basis composite on top of `data/train/v22_weighted_aligned.jsonl`, built as `data/train/v25_legal_consultation_basis.jsonl`.
+- Training artifact: `artifacts/runs/sft-v25-legal-consultation-basis-async2-20260511-122106`
+- Train config: `num_epochs=1, batch_size=256, learning_rate=1e-4, rank=16, max_steps=120, lr_schedule=cosine`
+- Periodic proxy peaked at step 120 with `eval_lawbench_avg=0.5631680261061187`, but the final cleaned full eval landed at `eval_lawbench_avg=0.5206`
+- Companion full-eval metrics: `eval_mem_avg=0.4147`, `eval_understanding_avg=0.5492`, `eval_application_avg=0.5113`, `eval_abstention_rate=0.0181`
+- Decision: `discard_full_gate_fail`
+- Diagnostic: the high-confidence legal-consultation basis slice is useful only as a merge candidate; by itself it is too small for `batch_size=256`, and the merged run still regressed on the final full benchmark
+
+Short note on `v26`-`v28`:
+
+- `v26` (`data/train/v26_legal_consultation_basis.jsonl`) spiked to step-40 proxy `0.5749`, but the completed wrapper run finished at full `eval_lawbench_avg=0.5154` with `eval_mem_avg=0.4144`, `eval_understanding_avg=0.5274`, `eval_application_avg=0.5256`, and `eval_abstention_rate=0.0304`; decision: `discard_full_gate_fail`
+- `v27` (`data/train/v27_legal_consultation_format_aligned.jsonl`) reached 19/20-task full `0.5308` before a `429 rate_limited` failure on `3-8`; the standalone `3-8` confirm scored `0.2023`, yielding merged full `0.5144`; decision: `discard_full_gate_fail`
+- `v28` (`data/train/v28_legal_consultation_format_tight.jsonl`) kept the proxy competitive through step 120 (`0.5666`, with a step-80 peak of `0.5679`) but still finished at full `eval_lawbench_avg=0.5155`; companion metrics were `eval_mem_avg=0.4151`, `eval_understanding_avg=0.5206`, `eval_application_avg=0.5342`, `eval_abstention_rate=0.0222`, and `3-8 legal-consultation=0.1725`; decision: `discard_full_gate_fail`
+
+Qwen3-235B-Instruct (Base) result:
+
+- family: `base-model`
+- checkpoint: `Qwen/Qwen3-235B-A22B-Instruct-2507`
+- eval data: `data/eval/full.jsonl`
+- eval config: `eval_only, eval_max_tokens=1024, max_concurrent_requests=128, mint_timeout=600`
+- wall clock: `6016.3s`
+- artifact: `artifacts/runs/eval-base-qwen3-235b-20260514-235000`
+- `eval_lawbench_avg=0.5944` on `data/eval/full.jsonl`
+- companion metrics: `eval_mem_avg=0.6679`, `eval_understanding_avg=0.5168`, `eval_application_avg=0.6729`, `eval_abstention_rate=0.0092`
+
+Qwen3-235B-Instruct (Control) result:
+
+- family: `disc_lawsft_fulljsonl_v23recipe_control_235b`
+- checkpoint: `Qwen/Qwen3-235B-A22B-Instruct-2507`
+- train data: `data/train/full.jsonl`
+- train config: `num_epochs=1, batch_size=8, learning_rate=1e-4, rank=16, max_steps=120, lr_schedule=cosine`
+- train artifact: `artifacts/runs/sft-control-disc-lawsft-v23recipe-lr1e4-120step-search-qwen3-235b-20260517-013930-bs8-tmux`
+- train wall clock: `12805.5s`
+- full run wall clock: `18883.5s`
+- `eval_lawbench_avg=0.6113` on `data/eval/full.jsonl`
+- companion metrics: `eval_mem_avg=0.6953`, `eval_understanding_avg=0.5404`, `eval_application_avg=0.6789`, `eval_abstention_rate=0.0081`
+- periodic proxy trajectory on `data/eval/train_eval_1000.jsonl`: step20 `0.6584`, step40 `0.6647`, step60 `0.6687`, step80 `0.6786`, step100 `0.6734`, step120 `0.6727`
+- note: the final full benchmark beats the 235B base by `+0.0170`, but the proxy/full gap remains substantial
+
+Qwen3-30B-Instruct (Base) result:
+
+- family: `base-model`
+- checkpoint: `Qwen/Qwen3-30B-A3B-Instruct-2507`
+- eval data: `data/eval/full.jsonl`
+- eval config: `eval_only, eval_max_tokens=1024, max_concurrent_requests=32, mint_timeout=3600`
+- wall clock: `14282.7s`
+- artifact: `artifacts/runs/eval-base-qwen3-30b-20260515-013000-r32`
+- `eval_lawbench_avg=0.5376` on `data/eval/full.jsonl`
+- companion metrics: `eval_mem_avg=0.5556`, `eval_understanding_avg=0.4578`, `eval_application_avg=0.6327`, `eval_abstention_rate=0.0180`
+
+Qwen3-4B-Instruct (Base) result:
+
+- family: `base-model`
+- checkpoint: `Qwen/Qwen3-4B-Instruct-2507`
+- eval data: `data/eval/full.jsonl`
+- eval config: `eval_only, eval_max_tokens=1024, max_concurrent_requests=128, mint_timeout=600`
+- wall clock: `1655.1s`
+- original-scorer artifact: `artifacts/runs/eval-base-qwen3-4b-full-20260505-0138`
+- original-scorer `eval_lawbench_avg=0.4628` on `data/eval/full.jsonl`
+- cleaned-scorer artifact: `artifacts/runs/eval-base-qwen3-4b-full-cleanedscorer-20260512-1101`
+- cleaned-scorer `eval_lawbench_avg=0.4793` on `data/eval/full.jsonl`
+- `eval_lawbench_avg=0.4920` on `data/eval/train_eval_1000.jsonl`
+
+Qwen3-4B-Instruct (SFT) result:
+
+- family: `qwen3b-sft-ar-control-disc-lawsft-v23recipe-step120`
+- train data: `data/train/full.jsonl`
+- recipe: `lr=1e-4, rank=16, batch_size=256, max_steps=120, lr_schedule=cosine`
+- selected checkpoint step: `120`
+- proxy trajectory on `data/eval/train_eval_1000.jsonl`: step120 `0.5070`
+- original-scorer clean confirm artifact: `artifacts/runs/eval-full-control-disc-lawsft-v23recipe-step120-confirm-20260508-2048`
+- eval data: `data/eval/full.jsonl`
+- eval config: `eval_only, eval_max_tokens=1024, max_concurrent_requests=32, mint_timeout=600`
+- original-scorer `eval_lawbench_avg=0.4712` on `data/eval/full.jsonl`
+- original-scorer companion metrics: `eval_mem_avg=0.4031`, `eval_understanding_avg=0.4251`, `eval_application_avg=0.5459`, `eval_abstention_rate=0.0187`
+- original-scorer delta vs base: `+0.0085` (`0.4712 - 0.4628`)
+- original-scorer delta vs SFT-AR: `-0.0367` (`0.4712 - 0.5079`)
+- cleaned-scorer clean confirm artifact: `artifacts/runs/eval-full-control-disc-lawsft-v23recipe-step120-cleanedscorer-20260512-1101`
+- cleaned-scorer `eval_lawbench_avg=0.4914` on `data/eval/full.jsonl`
+- cleaned-scorer companion metrics: `eval_mem_avg=0.4105`, `eval_understanding_avg=0.4622`, `eval_application_avg=0.5482`, `eval_abstention_rate=0.0187`
+- cleaned-scorer delta vs base: `+0.0122` (`0.4914 - 0.4793`)
+- cleaned-scorer delta vs SFT-AR: `-0.0477` (`0.4914 - 0.5391`)
+
+Qwen3-4B-Instruct (SFT-AR) checked best:
+
+Current checked best:
+
+- family: `v23_weighted_aligned_120step`
+- train data: `data/train/v22_weighted_aligned.jsonl`
+- train config: `num_epochs=1, batch_size=256, learning_rate=1e-4, rank=16, max_steps=120, lr_schedule=cosine`
+- training artifact: `artifacts/runs/sft-v23-weighted-aligned-120step-lr1e4-search-qwen3-4b-20260508-051304`
+- selected checkpoint step: `100`
+- original-scorer clean confirm artifact: `artifacts/runs/eval-full-v23-step100-confirm-20260508-084052`
+- eval data: `data/eval/full.jsonl`
+- eval config: `eval_only, eval_max_tokens=1024, max_concurrent_requests=32, mint_timeout=600`
+- train wall clock: `~11164s` summed from per-step timings (`~3.10h`)
+- eval wall clock: artifact not stably recorded in `run.json`
+- original-scorer `eval_lawbench_avg=0.5079` on `data/eval/full.jsonl`
+- original-scorer companion metrics: `eval_mem_avg=0.4069`, `eval_understanding_avg=0.4969`, `eval_application_avg=0.5469`, `eval_abstention_rate=0.0134`
+- original-scorer delta vs previous checked best `v10`: `+0.0191` (`0.5079 - 0.4889`)
+- cleaned-scorer clean confirm artifact: `artifacts/runs/eval-full-v24-step100-cleanedscorer-confirm-20260512-1101`
+- cleaned-scorer `eval_lawbench_avg=0.5391` on `data/eval/full.jsonl`
+- cleaned-scorer companion metrics: `eval_mem_avg=0.4172`, `eval_understanding_avg=0.5553`, `eval_application_avg=0.5493`, `eval_abstention_rate=0.0135`
+
+![](figures/lawbench_qwen3_4b_comparison_snapshot.png)
+
+This figure compares the checked 4B / 30B / 235B Base, SFT, and current SFT-AR LawBench results, while the per-task delta panels remain focused on the 4B SFT-AR checkpoint against GPT-4 and the 4B SFT control.
+
+Key checked comparisons:
+
+- cleaned-scorer 4B full confirms used in the figure: Base `0.4793`, SFT `0.4914`, SFT-AR `0.5391`
+- larger-model full confirms used in the figure: 30B Base `0.5376` (old scorer `0.5245`), 30B SFT `0.5605` (old scorer `0.5412`), 30B SFT-AR reference `0.5907` (`sftar_qwen3_30b_weighted_aligned`, on-disk stamp `v32`, old scorer `0.5676`), 235B Base `0.5944` (old scorer `0.5730`), 235B SFT `0.6113` (old scorer `0.5866`), and 235B SFT-AR reference `0.6393` (`sftar_qwen3_235b_weighted_aligned_step40`, on-disk stamp `v29`, old scorer `0.6059`); these larger-model SFT-AR rows are single-shot reference experiments, not numbered 4B versions; old scorer values are recomputed offline from the saved full-benchmark predictions by feeding raw `assistant_text` back into the official scorer path
+- `v10` checked best: `eval_lawbench_avg=0.4889` from `artifacts/runs/eval-full-v10-step40-confirm-20260507-044221`
+- `v23` main proxy trajectory on `data/eval/train_eval_1000.jsonl`: step20 `0.5219`, step40 `0.5268`, step60 `0.5430`, step80 `0.5475`, step100 `0.5554`, step120 `0.5550`
+- `v22` on the same weighted-aligned manifest under the old 80-step search line peaked at step40 `0.5279`, which was a near miss and led to the exposure diagnosis that motivated `v23`
+
+![](figures/lawbench_qwen3_4b_autoresearch.png)
+
+This figure shows the numbered SFT-AR search trajectory through `v23`: gray points are discarded proxy runs, green points and the green step line are retained proxy variants, and amber points are available full-eval confirmations. Detailed per-version decisions live in `autoresearch.md`, `autoresearch_registry.md`, and `results.tsv`.

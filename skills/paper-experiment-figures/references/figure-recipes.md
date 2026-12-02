@@ -20,6 +20,12 @@ Good defaults:
 - optional inset only when the early regime contains the main story
 - if optimization and benchmark are discussed separately, prefer separate exported figures rather than a forced 1x2 layout
 
+Template starting point:
+
+- `templates/figure_single_run_training_eval_curves.md`
+
+If the request starts from a raw run directory rather than a chosen figure question, read `log-path-first-workflow.md` first.
+
 ## 2. Evaluation curve
 
 Use for benchmark metrics measured periodically during training.
@@ -45,6 +51,10 @@ Use for a small set of systems across a small set of benchmarks.
 
 Avoid when the result table is wide or when the user really wants a trend over time.
 
+Template starting point:
+
+- `templates/figure_comparison_bars_or_snapshot.md`
+
 ## 4. Delta bars
 
 Use for per-task improvement or regression against a baseline.
@@ -54,6 +64,10 @@ Use for per-task improvement or regression against a baseline.
 - use a diverging zero-centered axis
 
 This is often better than grouped bars for ablations because it shows gain and loss direction immediately.
+
+Template starting point:
+
+- `templates/figure_comparison_bars_or_snapshot.md`
 
 ## 5. Compact paper multi-panel
 
@@ -70,18 +84,22 @@ Only choose these layouts when the joint reading story is stronger than separate
 
 For a single-panel export, avoid a redundant inner panel title when the figure title already names the experiment and metric.
 
+Template starting point:
+
+- `templates/figure_comparison_bars_or_snapshot.md`
+
 ## 6. Style presets
 
-### Editorial-paper hybrid
+### Mind Lab editorial-paper hybrid
 
-Use when the goal is fast visual scanning with paper-safe discipline.
+Use when the goal is fast visual scanning with paper-safe discipline and a modern research-lab editorial feel.
 
-- white background
-- black text
-- thin lines
-- subtle grid
-- one bright highlight color
-- quiet context lines
+- white background by default; optional dark theme only when the surrounding asset or request is dark
+- black text, dark-gray axes, subtle gray grid
+- thin lines, small markers, small-radius bars, generous whitespace
+- one bright highlight color for the main claim
+- mapped distinction colors or quiet neutral lines for secondary context
+- preserve existing title, legend, and data-label presence when restyling a source chart
 - strong contrast and fast scan speed over decorative polish
 
 ### Strict paper

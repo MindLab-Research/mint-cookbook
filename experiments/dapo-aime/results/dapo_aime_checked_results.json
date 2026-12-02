@@ -1,0 +1,156 @@
+{
+  "experiment": "dapo-aime",
+  "status": "checked",
+  "benchmark_anchor": "data/eval/aime2024.jsonl",
+  "notes": [
+    "Train-side accuracy comes from train/metrics.jsonl and is not a held-out AIME eval metric.",
+    "Held-out AIME accuracy comes from periodic eval checkpoints or final eval-only confirmation runs.",
+    "Full raw run logs are intentionally not vendored in this repository. Use the recorded run labels to locate the checked evidence bundle in the internal research archive."
+  ],
+  "runs": [
+    {
+      "label": "4b-32k-grpo-20260518-19",
+      "model": "Qwen/Qwen3-4B-Instruct-2507",
+      "line": "32k direct GRPO variant",
+      "train_data": "data/train/full.jsonl",
+      "eval_data": [
+        "data/eval/aime2024.jsonl"
+      ],
+      "train_config": {
+        "grpo_steps_target": 200,
+        "observed_train_steps_in_curve": 114,
+        "groups_per_batch": 32,
+        "group_size": 16,
+        "rl_learning_rate": "1e-4",
+        "rl_temperature": 1.0,
+        "rl_max_tokens": 32768,
+        "model_config_overrides": {
+          "inference_dp": 4,
+          "max_model_len": 65536,
+          "max_num_batched_tokens": 1024,
+          "max_lora_rank": 64
+        },
+        "eval_every_steps": 5,
+        "save_every_steps": 5,
+        "eval_num_samples": 1,
+        "eval_temperature": 1.0,
+        "eval_top_p": 0.7
+      },
+      "train_side_summary": {
+        "first_step": 1,
+        "last_step_in_curve": 114,
+        "train_accuracy_raw_first": 0.375,
+        "train_accuracy_raw_last": 0.5625,
+        "train_accuracy_raw_max": 0.84375,
+        "train_accuracy_ema_last": 0.5274,
+        "train_accuracy_ema_max": 0.6608
+      },
+      "heldout_aime2024_eval_summary": {
+        "first_eval_step": 5,
+        "last_eval_step": 150,
+        "best_eval_accuracy": 0.7,
+        "best_eval_steps": [
+          20,
+          50
+        ],
+        "step_100_eval_accuracy": 0.6333333333333333,
+        "step_150_eval_accuracy": 0.4666666666666667,
+        "step_150_final_answer_format_success": 0.8333333333333334,
+        "step_150_avg_completion_tokens": 15424.166666666666
+      },
+      "artifacts": {
+        "curve_csv": "results/dapo_aime_train_eval_curve.csv",
+        "figure_png": "figures/dapo-aime-4b-train-eval.png",
+        "figure_svg": "figures/dapo-aime-4b-train-eval.svg"
+      },
+      "source_evidence_ids": [
+        "4b-32k-step001-045",
+        "4b-32k-step046-050",
+        "4b-32k-step051-150"
+      ]
+    },
+    {
+      "label": "8b-longctx-step240-20260513-18",
+      "model": "Qwen/Qwen3-8B",
+      "line": "long-context direct GRPO scale-up variant",
+      "train_data": "data/train/full.jsonl",
+      "eval_data": [
+        "data/eval/aime2024.jsonl",
+        "data/eval/aime2025.jsonl",
+        "data/eval/aime2026.jsonl"
+      ],
+      "train_config": {
+        "rank": 16,
+        "grpo_steps": 240,
+        "groups_per_batch": 4,
+        "group_size": 8,
+        "stream_minibatches_per_step": 2,
+        "max_train_prompts": 64,
+        "rl_temperature": 0.7,
+        "rl_max_tokens": 31219,
+        "eval_max_tokens": 31219,
+        "dynamic_sampling_type": "none",
+        "dynamic_sampling_max_rollout_waves": 0,
+        "eval_every_steps": 20,
+        "save_every_steps": 10,
+        "tail_grace_seconds": 1800,
+        "max_concurrent_requests": 32,
+        "mint_timeout": 9000,
+        "client_create_timeout": 1800,
+        "eval_num_samples": 1,
+        "eval_temperature": 1.0,
+        "eval_top_p": 0.7
+      },
+      "train_side_summary": {
+        "first_step": 1,
+        "last_step": 240,
+        "train_accuracy_raw_first": 0.1875,
+        "train_accuracy_raw_last": 0.75,
+        "train_accuracy_raw_max": 1.0,
+        "train_accuracy_ema_last": 0.688,
+        "train_accuracy_ema_max": 0.841
+      },
+      "heldout_aime2024_eval_summary": {
+        "first_eval_step": 20,
+        "last_eval_step": 240,
+        "best_eval_accuracy": 0.8333333333333334,
+        "best_eval_step": 40,
+        "step_240_eval_accuracy": 0.6666666666666666,
+        "step_240_final_answer_format_success": 0.9,
+        "step_240_avg_completion_tokens": 14851.133333333333
+      },
+      "final_multiyear_eval": {
+        "checkpoint": "step 240 sampler",
+        "wall_clock_seconds": 3737.2,
+        "max_concurrent_requests": 32,
+        "aime2024": {
+          "eval_accuracy": 0.6666666666666666,
+          "solved": "20/30",
+          "final_answer_format_success": 0.9,
+          "avg_completion_tokens": 14851.1
+        },
+        "aime2025": {
+          "eval_accuracy": 0.6333333333333333,
+          "solved": "19/30",
+          "final_answer_format_success": 0.8667,
+          "avg_completion_tokens": 15511.3
+        },
+        "aime2026": {
+          "eval_accuracy": 0.6,
+          "solved": "18/30",
+          "final_answer_format_success": 0.7667,
+          "avg_completion_tokens": 14289.4
+        }
+      },
+      "artifacts": {
+        "curve_csv": "results/dapo_aime_train_eval_curve.csv",
+        "figure_png": "figures/dapo-aime-8b-train-eval.png",
+        "figure_svg": "figures/dapo-aime-8b-train-eval.svg"
+      },
+      "source_evidence_ids": [
+        "8b-longctx-train-step001-240",
+        "8b-longctx-final-eval-step240"
+      ]
+    }
+  ]
+}

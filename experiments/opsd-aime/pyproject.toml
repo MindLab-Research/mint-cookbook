@@ -1,0 +1,18 @@
+[project]
+name = "opsd-aime"
+version = "0.1.0"
+description = "Eval-first OPSD harness scaffold with AIME 2024/2025/2026 evaluation on MinT"
+requires-python = ">=3.11"
+dependencies = [
+    "jinja2>=3.1",
+    "mindlab-toolkit @ git+https://github.com/MindLab-Research/mindlab-toolkit.git@5f061c4a97efcc015002c974199b58b1cdf9c58e",
+    "pyarrow>=14",
+    "tinker==0.16.1",
+    "transformers>=4.50",
+]
+
+[tool.uv]
+package = false
+index-url = "https://pypi.tuna.tsinghua.edu.cn/simple"
+index-strategy = "first-index"
+python-downloads = "never"

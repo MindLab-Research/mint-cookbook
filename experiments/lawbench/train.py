@@ -21,6 +21,11 @@ import time
 from pathlib import Path
 from typing import Any, Awaitable, Callable
 
+try:
+    import fcntl
+except ImportError:  # pragma: no cover - non-POSIX fallback
+    fcntl = None
+
 # ===== Paths and constants =====
 
 EXPERIMENT_DIR = Path(__file__).resolve().parent
@@ -30,6 +35,7 @@ DEFAULT_HF_HOME = str(Path.home() / ".cache" / "huggingface")
 DEFAULT_BASE_MODEL = "Qwen/Qwen3-4B-Instruct-2507"
 DEFAULT_TRAIN_DATA_PATH = DATA_DIR / "train" / "full.jsonl"
 OFFICIAL_SCORER_DIR = EXPERIMENT_DIR / "third_party" / "lawbench_official" / "evaluation"
+OFFICIAL_SCORER_LOCK_PATH = OFFICIAL_SCORER_DIR / ".official_scorer.lock"
 LOCAL_ENV_KEYS = {"MINT_BASE_URL", "MINT_API_KEY"}
 
 SUPPORTED_LEVELS = {"memory", "understanding", "application"}
@@ -109,6 +115,15 @@ def create_service_client(*, timeout: float | None = None) -> Any:
     )
 
 
+def close_service_client_quietly(service_client: Any | None) -> None:
+    if service_client is None:
+        return
+    close_fn = getattr(service_client, "close", None)
+    if callable(close_fn):
+        with contextlib.suppress(Exception):
+            close_fn()
+
+
 def is_sampler_model_path(model_ref: str) -> bool:
     """Recognize sampler-weight references produced by either tinker or mint.
 
@@ -123,12 +138,9 @@ def is_sampler_model_path(model_ref: str) -> bool:
 async def create_sampling_client(service_client: Any, base_model: str) -> Any:
     client_kwargs = {"model_path": base_model} if is_sampler_model_path(base_model) else {"base_model": base_model}
     create_fn = getattr(service_client, "create_sampling_client_async", None)
-    if callable(create_fn):
-        return await resolve_api_result_async(create_fn(**client_kwargs))
-    create_fn = getattr(service_client, "create_sampling_client", None)
-    if callable(create_fn):
-        return resolve_api_result(create_fn(**client_kwargs))
-    raise RuntimeError("Service client must expose create_sampling_client")
+    if not callable(create_fn):
+        raise RuntimeError("Service client must expose create_sampling_client_async")
+    return await resolve_api_result_async(create_fn(**client_kwargs))
 
 
 def resolve_api_result(maybe_result: Any) -> Any:
@@ -149,6 +161,38 @@ async def resolve_api_result_async(maybe_result: Any) -> Any:
     if hasattr(maybe_result, "result") and callable(maybe_result.result):
         return await resolve_api_result_async(await asyncio.to_thread(maybe_result.result))
     return maybe_result
+
+
+def format_exception_text(exc: BaseException, *, timeout_seconds: float | None = None) -> str:
+    if timeout_seconds is not None and isinstance(exc, TimeoutError):
+        return f"{exc} (timeout_seconds={float(timeout_seconds):.1f})"
+    return f"{type(exc).__name__}: {exc}"
+
+
+def is_runtime_unavailable_error(exc: BaseException) -> bool:
+    if isinstance(exc, TimeoutError):
+        return True
+    text = format_exception_text(exc).lower()
+    return (
+        "requested pinned node(s) are not alive" in text
+        or "actor is unavailable" in text
+        or "socket closed" in text
+        or "request timed out" in text
+        or "apiconnectionerror" in text
+        or "connection error" in text
+        or "session heartbeat failed" in text
+        or "missing sampled-token logprob" in text
+    )
+
+
+def is_rate_limited_error(exc: BaseException) -> bool:
+    text = format_exception_text(exc).lower()
+    return (
+        "rate_limited" in text
+        or "rate limited" in text
+        or "status code e.status_code=429" in text
+        or "ratelimiterror" in text
+    )
 
 
 # ===== CLI =====
@@ -215,8 +259,27 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         type=int,
         default=int(os.environ.get("LAWBENCH_BATCH_SIZE", "8")),
     )
-    parser.add_argument("--lr-schedule", choices=("linear", "cosine"), default="linear")
-    parser.add_argument("--eval-every", type=int, default=0, help="Eval every N completed steps; 0 = only after training.")
+    parser.add_argument(
+        "--grad-clip-norm",
+        type=float,
+        default=float(os.environ.get("LAWBENCH_GRAD_CLIP_NORM", "0.0")),
+        help="Gradient clipping norm for SFT training. Default: 0.0 (no clipping).",
+    )
+    parser.add_argument(
+        "--lr-schedule",
+        choices=("linear", "cosine"),
+        default="cosine",
+        help=(
+            "Learning-rate schedule for SFT training. The maintained LawBench line "
+            "uses `cosine`; override explicitly when running a schedule ablation."
+        ),
+    )
+    parser.add_argument(
+        "--eval-every",
+        type=int,
+        default=0,
+        help="Queue periodic eval every N completed steps in the background; 0 = only after training.",
+    )
     parser.add_argument("--save-every", type=int, default=0, help="Checkpoint every N steps; 0 = only after training.")
     parser.add_argument(
         "--train-metrics-every",
@@ -224,8 +287,7 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         default=1,
         help=(
             "Append one train/metrics.jsonl row every N completed optim steps (1=every step). "
-            "Always records the first train step, the last step, and any step that runs periodic eval "
-            "(merged test/* eval scalars)."
+            "Always records the first train step, the last step, and any step that queues periodic eval."
         ),
     )
     parser.add_argument(
@@ -238,10 +300,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         "--load-checkpoint-path",
         default="",
         help=(
-            "Saved training state path for a fresh weight-only training start. "
-            "Ignored when the current --log-path already contains a resumable "
-            "state_path in train/checkpoints.jsonl (that row triggers automatic "
-            "same-run resume instead)."
+            "Checkpoint path for a fresh weight-only training start (loads LoRA weights only). "
+            "Does not restore optimizer state; same-run resume uses checkpoints.jsonl instead."
         ),
     )
     return parser.parse_args(argv)
@@ -283,12 +343,16 @@ def prepare_run_dir(log_path: Path) -> Path:
     log_path.mkdir(parents=True, exist_ok=True)
     if "smoke" in log_path.name:
         latest = log_path.parent / "latest"
-        if latest.is_symlink() or latest.is_file():
-            latest.unlink()
-        elif latest.exists():
-            shutil.rmtree(latest)
         latest.parent.mkdir(parents=True, exist_ok=True)
-        latest.symlink_to(log_path.resolve(), target_is_directory=True)
+        try:
+            if latest.is_symlink() or latest.is_file():
+                latest.unlink()
+            elif latest.exists():
+                shutil.rmtree(latest)
+            latest.symlink_to(log_path.resolve(), target_is_directory=True)
+        except FileNotFoundError:
+            # Another concurrent smoke/preflight run may race on the shared latest symlink.
+            pass
     return log_path
 
 def cached_tokenizer_dir(model_name: str) -> Path | None:
@@ -416,6 +480,27 @@ def temporary_cwd(path: Path) -> Any:
         os.chdir(previous)
 
 
+@contextlib.contextmanager
+def official_scorer_process_lock() -> Any:
+    """Serialize vendored scorer calls across processes.
+
+    The upstream LawBench scorers reuse fixed scratch filenames like
+    ``tmp_pred.para`` and ``tmp_gold.para`` under ``evaluation/utils/``.
+    Without a host-local lock, overlapping eval jobs can corrupt one another's
+    scratch files even when their run directories differ.
+    """
+    OFFICIAL_SCORER_LOCK_PATH.parent.mkdir(parents=True, exist_ok=True)
+    with OFFICIAL_SCORER_LOCK_PATH.open("a+", encoding="utf-8") as lock_handle:
+        if fcntl is None:
+            yield
+            return
+        fcntl.flock(lock_handle.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(lock_handle.fileno(), fcntl.LOCK_UN)
+
+
 def scalar_metric_items(metrics: dict[str, Any]) -> dict[str, float]:
     """Filter a metrics dict to only numeric, non-boolean scalars."""
     scalars: dict[str, float] = {}
@@ -528,6 +613,9 @@ async def sample_assistant_message(
     tokenizer: Any,
     messages: list[dict[str, str]],
     args: argparse.Namespace,
+    *,
+    sampler_factory: Callable[[], Awaitable[Any]] | None = None,
+    log_label: str = "eval_sample",
 ) -> dict[str, str]:
     prompt_tokens = build_generation_prompt_tokens(tokenizer, messages)
     sampling_params = types.SamplingParams(
@@ -540,15 +628,43 @@ async def sample_assistant_message(
         "num_samples": 1,
         "sampling_params": sampling_params,
     }
-    sample_fn = getattr(sampler, "sample_async", None)
-    if callable(sample_fn):
-        result = await resolve_api_result_async(sample_fn(**kwargs))
-    else:
-        sample_fn = getattr(sampler, "sample", None)
-        if not callable(sample_fn):
-            raise RuntimeError("Sampler must expose sample or sample_async")
-        result = await asyncio.to_thread(lambda: resolve_api_result(sample_fn(**kwargs)))
-    return build_assistant_message(tokenizer, result)
+    current_sampler = sampler
+    max_recovery_attempts = 2
+    max_rate_limit_attempts = 6
+    rate_limit_backoff_seconds = 5.0
+    rate_limit_attempt = 0
+    for attempt in range(max_recovery_attempts + 1):
+        try:
+            sample_fn = getattr(current_sampler, "sample_async", None)
+            if not callable(sample_fn):
+                raise RuntimeError("Sampler must expose sample_async")
+            result = await resolve_api_result_async(sample_fn(**kwargs))
+            return build_assistant_message(tokenizer, result)
+        except Exception as exc:  # noqa: BLE001 - runtime recovery path
+            if is_rate_limited_error(exc) and rate_limit_attempt < max_rate_limit_attempts:
+                rate_limit_attempt += 1
+                sleep_seconds = rate_limit_backoff_seconds * (2 ** (rate_limit_attempt - 1))
+                print(
+                    f"!! sampler_rate_limited {log_label} attempt={rate_limit_attempt}/{max_rate_limit_attempts} "
+                    f"sleep={sleep_seconds:.1f}s reason={format_exception_text(exc)}",
+                    flush=True,
+                )
+                await asyncio.sleep(sleep_seconds)
+                continue
+            if (
+                sampler_factory is None
+                or not is_runtime_unavailable_error(exc)
+                or attempt >= max_recovery_attempts
+            ):
+                raise
+            print(
+                f"!! sampler_recreate {log_label} attempt={attempt + 1}/{max_recovery_attempts} "
+                f"reason={format_exception_text(exc)}",
+                flush=True,
+            )
+            current_sampler = await sampler_factory()
+            await asyncio.sleep(1.0)
+    raise RuntimeError("unreachable sampler recovery loop exit")
 
 
 # ===== SFT / training helpers =====
@@ -748,33 +864,6 @@ def step_to_loop_position(step: int, *, n_batches: int, num_epochs: int) -> tupl
     return step // n_batches, step % n_batches
 
 
-def shuffled_train_rows_for_epoch(
-    train_rows: list[dict[str, Any]],
-    *,
-    seed: int,
-    epoch_idx: int,
-) -> list[dict[str, Any]]:
-    shuffled = list(train_rows)
-    random.Random(f"{seed}:{epoch_idx}").shuffle(shuffled)
-    return shuffled
-
-
-def max_logged_step(path: Path) -> int | None:
-    max_step: int | None = None
-    for row in load_existing_jsonl(path):
-        value = row.get("step")
-        if value is None:
-            continue
-        try:
-            parsed = int(value)
-        except (TypeError, ValueError) as exc:
-            raise RuntimeError(f"{path} contains non-integer step value `{value}`") from exc
-        if parsed < 0:
-            raise RuntimeError(f"{path} contains negative step value `{parsed}`")
-        max_step = parsed if max_step is None else max(max_step, parsed)
-    return max_step
-
-
 def get_last_resumable_checkpoint(log_path: Path) -> dict[str, Any] | None:
     checkpoints_path = log_path / "train" / "checkpoints.jsonl"
     checkpoint_rows = load_existing_jsonl(checkpoints_path)
@@ -790,18 +879,7 @@ def validate_resume_contract(
     *,
     resume_checkpoint: dict[str, Any] | None,
 ) -> None:
-    """Require current args to match the run.json recorded on the resumed run.
-
-    Automatic same-run resume keys off the current ``--log-path``; when a
-    resumable ``state_path`` row is present, reject mismatched run-defining
-    args before append-only logs continue. Missing ``run.json`` (older
-    resume targets) is tolerated.
-
-    Run-scoped append-only streams sliding past the last checkpoint are not
-    a resume failure on their own; this contract does not gate resume on
-    ``train/metrics.jsonl`` / ``train/batches.jsonl`` / ``eval/periodic.jsonl``
-    being exactly aligned to the last checkpoint.
-    """
+    """Require current args to match the run.json recorded on the resumed run."""
     if resume_checkpoint is None:
         return
 
@@ -887,6 +965,17 @@ def resolve_resume_state(
     return start_step, start_epoch_idx, start_batch_idx
 
 
+def shuffled_train_rows_for_epoch(
+    train_rows: list[dict[str, Any]],
+    *,
+    seed: int,
+    epoch_idx: int,
+) -> list[dict[str, Any]]:
+    shuffled = list(train_rows)
+    random.Random(f"{seed}:{epoch_idx}").shuffle(shuffled)
+    return shuffled
+
+
 def preview_text(text: str, limit: int = SFT_TEXT_PREVIEW_CHARS) -> str:
     collapsed = WHITESPACE_RE.sub(" ", str(text)).strip()
     if len(collapsed) <= limit:
@@ -923,7 +1012,9 @@ def build_supervised_batch_trace_record(
     for row_index, row in enumerate(batch_rows, start=1):
         prompt = str(row["prompt"])
         assistant_text = str(row["assistant_text"])
-        prompt_tokens = count_text_tokens(tokenizer, prompt, add_special_tokens=True)
+        prompt_tokens = len(
+            build_generation_prompt_tokens(tokenizer, build_eval_messages(row))
+        )
         assistant_text_tokens = count_text_tokens(tokenizer, assistant_text, add_special_tokens=False)
         assistant_text_loss_tokens = assistant_text_tokens + 1
         example_id = extract_row_id(row, fallback=f"step-{step}-row-{row_index}")
@@ -979,8 +1070,14 @@ def build_supervised_batch_trace_record(
         "examples": examples,
     }
 
+
 def build_supervised_row_datum(tokenizer: Any, row: dict[str, Any]) -> Any:
-    prompt_tokens = tokenizer.encode(str(row["prompt"]), add_special_tokens=True)
+    # Keep SFT prompt construction aligned with eval-time sampling so the
+    # training distribution matches the benchmark chat format.
+    prompt_tokens = build_generation_prompt_tokens(
+        tokenizer,
+        build_eval_messages(row),
+    )
     return build_supervised_datum(
         tokenizer,
         prompt_tokens,
@@ -1172,9 +1269,29 @@ def strip_special_tokens(text: str) -> str:
 
 
 def format_prediction_for_artifact(assistant_text: str) -> str:
-    """Human-readable prediction text for ``eval/predictions.jsonl`` (scores still use raw assistant text)."""
+    """Normalize assistant-visible text for eval artifacts and scorer input."""
     collapsed = strip_special_tokens(assistant_text)
     return re.sub(r"\s+", " ", collapsed).strip()
+
+
+def format_prediction_for_scoring(prediction: dict[str, Any]) -> str:
+    raw_assistant_text = str(
+        prediction.get("_raw_assistant_text")
+        or prediction.get("assistant_text")
+        or prediction.get("prediction")
+        or ""
+    )
+    return format_prediction_for_artifact(raw_assistant_text)
+
+
+_CONSECUTIVE_REPEAT_RE = re.compile(r"(.{3,100}?)\1{2,}")
+
+
+def truncate_repetition(text: str) -> str:
+    m = _CONSECUTIVE_REPEAT_RE.search(text)
+    if m:
+        return text[: m.start() + len(m.group(1))]
+    return text
 
 
 # ===== Task-specific adapters (customize these for your benchmark) =====
@@ -1202,7 +1319,7 @@ def build_eval_messages(row: dict[str, Any]) -> list[dict[str, str]]:
 def build_official_scorer_record(row: dict[str, Any], prediction_text: str) -> dict[str, str]:
     return {
         "origin_prompt": str(row.get("prompt") or ""),
-        "prediction": prediction_text,
+        "prediction": truncate_repetition(prediction_text),
         "refr": str(row.get("expected") or ""),
     }
 
@@ -1224,13 +1341,9 @@ def build_official_scorer_task_records(
         task_id = str(row.get("task_id") or prediction.get("task_id") or "").strip()
         if not task_id:
             raise RuntimeError("Official scorer requires eval rows with task_id for every example")
-        raw_assistant_text = str(
-            prediction.get("_raw_assistant_text")
-            or prediction.get("assistant_text")
-            or prediction.get("prediction")
-            or ""
+        grouped.setdefault(task_id, []).append(
+            build_official_scorer_record(row, format_prediction_for_scoring(prediction))
         )
-        grouped.setdefault(task_id, []).append(build_official_scorer_record(row, raw_assistant_text))
     return grouped
 
 
@@ -1302,7 +1415,7 @@ def check_official_scorer_wiring(eval_rows: list[dict[str, Any]]) -> list[str]:
 
 def run_official_task_scorer(task_id: str, records: list[dict[str, str]]) -> dict[str, float]:
     scorer = load_official_task_scorer(task_id)
-    with temporary_cwd(OFFICIAL_SCORER_DIR):
+    with official_scorer_process_lock(), temporary_cwd(OFFICIAL_SCORER_DIR):
         result = scorer(records)
     if not isinstance(result, dict) or "score" not in result:
         raise RuntimeError(f"Official scorer for task {task_id} returned unexpected payload: {type(result).__name__}")
@@ -1521,6 +1634,7 @@ async def run_eval(
     eval_rows: list[dict[str, Any]],
     args: argparse.Namespace,
     *,
+    sampler_factory: Callable[[], Awaitable[Any]] | None = None,
     on_task_complete: Callable[[list[dict[str, Any]], list[dict[str, Any]], str], Awaitable[None] | None] | None = None,
 ) -> tuple[list[dict[str, Any]], list[dict[str, Any]], dict[str, Any]]:
     """Evaluate LawBench task_id-by-task_id, batching only within each task."""
@@ -1537,7 +1651,14 @@ async def run_eval(
 
     async def eval_one(index: int, row: dict[str, Any]) -> dict[str, Any]:
         messages = build_eval_messages(row)
-        assistant_message = await sample_assistant_message(sampler, tokenizer, messages, args)
+        assistant_message = await sample_assistant_message(
+            sampler,
+            tokenizer,
+            messages,
+            args,
+            sampler_factory=sampler_factory,
+            log_label=f"task={row.get('task_id', 'unknown')} example={extract_row_id(row, fallback=str(index))}",
+        )
         assistant_text = extract_assistant_text(assistant_message)
         return {
             "id": extract_row_id(row, fallback=f"example-{index}"),
@@ -1571,7 +1692,7 @@ async def run_eval(
                 run_official_task_scorer(
                     task_id,
                     [
-                        build_official_scorer_record(row, str(prediction["_raw_assistant_text"]))
+                        build_official_scorer_record(row, format_prediction_for_scoring(prediction))
                         for (_, row), prediction in zip(task_entries, task_predictions)
                     ],
                 ),
@@ -1596,9 +1717,9 @@ async def run_train(
 ) -> dict[str, float]:
     """Run epoch-based mini-batch SFT training loop with LR scheduling, periodic eval, and periodic checkpoint.
 
-    When ``--eval-every`` triggers after an ``optim_step``, eval scalars are merged into the same step's row in
-    ``train/metrics.jsonl`` under ``test/`` keys (same idea as ``tinker_cookbook.supervised`` merging eval into
-    ``log_metrics``). ``eval/periodic.jsonl`` still receives one line per eval for a stable eval-only stream.
+    When ``--eval-every`` triggers after an ``optim_step``, the periodic eval snapshot is queued in the background
+    so training can keep advancing. ``eval/periodic.jsonl`` still receives one line per eval for a stable eval-only
+    stream.
 
     Rows are **appended** to ``train/metrics.jsonl`` as training runs (cleared with other run-scoped JSONL on fresh
     starts). Cadence is controlled by ``--train-metrics-every``; stdout uses ``--train-print-every``.
@@ -1609,6 +1730,7 @@ async def run_train(
     if batch_size <= 0:
         raise RuntimeError(f"--batch-size must be positive, got {batch_size}")
     base_lr = float(args.learning_rate)
+    grad_clip_norm = float(getattr(args, "grad_clip_norm", 0.0))
     rank = int(args.rank)
     lr_schedule = str(args.lr_schedule)
     eval_every = int(args.eval_every)
@@ -1621,14 +1743,6 @@ async def run_train(
         max_steps=max_steps,
     )
     n_batches = len(train_rows) // batch_size
-    resume_checkpoint = get_last_resumable_checkpoint(log_path)
-    start_step, start_epoch_idx, start_batch_idx = resolve_resume_state(
-        log_path,
-        resume_checkpoint,
-        total_steps=total_steps,
-        n_batches=n_batches,
-        num_epochs=num_epochs,
-    )
     state_name_prefix = build_state_save_name(args.base_model, log_path)
 
     train_metrics_path = log_path / "train" / "metrics.jsonl"
@@ -1637,39 +1751,104 @@ async def run_train(
     train_print_every = int(args.train_print_every)
     train_metrics_enabled = train_metrics_every > 0
     periodic_eval_rows = eval_rows
+    resume_checkpoint = get_last_resumable_checkpoint(log_path)
+    start_step, start_epoch_idx, start_batch_idx = resolve_resume_state(
+        log_path,
+        resume_checkpoint,
+        total_steps=total_steps,
+        n_batches=n_batches,
+        num_epochs=num_epochs,
+    )
 
     print(
         f"Training: {len(train_rows)} examples, {n_batches} batches x {num_epochs} epochs = {total_steps} steps, "
-        f"batch_size={batch_size}, lr={base_lr}, schedule={lr_schedule}, rank={rank}, "
+        f"batch_size={batch_size}, lr={base_lr}, grad_clip_norm={grad_clip_norm}, schedule={lr_schedule}, rank={rank}, "
         f"periodic_eval_rows={len(periodic_eval_rows)}, "
         f"train_metrics_every={train_metrics_every}, train_print_every={train_print_every}, "
         f"batch_prompt_rows_per_step={DEFAULT_BATCH_PROMPT_RECORD_LIMIT}"
     )
+    if start_step > 0:
+        print(
+            f"Resume bookkeeping: start_step={start_step} start_epoch={start_epoch_idx} "
+            f"start_batch={start_batch_idx} total_steps={total_steps}"
+        )
+
+    latest_periodic_eval_metrics: dict[str, Any] = {}
+    pending_periodic_eval_spec: tuple[int, Any] | None = None
+    background_periodic_eval_task: asyncio.Task[tuple[int, dict[str, Any], list[dict[str, Any]]]] | None = None
+
+    async def run_background_periodic_eval(
+        step: int,
+        periodic_sampler: Any,
+    ) -> tuple[int, dict[str, Any], list[dict[str, Any]]]:
+        _, periodic_predictions, periodic_metrics = await run_eval(
+            periodic_sampler,
+            tokenizer,
+            periodic_eval_rows,
+            args,
+            sampler_factory=None,
+        )
+        sample_preds = [
+            {k: v for k, v in p.items() if k in ("id", "prediction", "correct", "expected", "assistant_text")}
+            for p in periodic_predictions[:PERIODIC_EVAL_SAMPLE_COUNT]
+        ]
+        return step, periodic_metrics, sample_preds
+
+    async def start_next_background_periodic_eval_if_idle() -> None:
+        nonlocal background_periodic_eval_task, pending_periodic_eval_spec
+        if background_periodic_eval_task is not None or pending_periodic_eval_spec is None:
+            return
+        next_step, next_sampler = pending_periodic_eval_spec
+        pending_periodic_eval_spec = None
+        print(
+            f">> periodic_eval_start step={next_step}/{total_steps} queued_remaining={int(pending_periodic_eval_spec is not None)}",
+            flush=True,
+        )
+        background_periodic_eval_task = asyncio.create_task(
+            run_background_periodic_eval(next_step, next_sampler),
+            name=f"lawbench_periodic_eval_step_{next_step}",
+        )
+
+    async def collect_background_periodic_eval_if_done() -> None:
+        nonlocal background_periodic_eval_task, latest_periodic_eval_metrics
+        if background_periodic_eval_task is None:
+            await start_next_background_periodic_eval_if_idle()
+            return
+        if not background_periodic_eval_task.done():
+            return
+        finished_step, periodic_metrics, sample_preds = await background_periodic_eval_task
+        background_periodic_eval_task = None
+        latest_periodic_eval_metrics = periodic_metrics
+        append_jsonl(
+            log_path / "eval" / "periodic.jsonl",
+            {"step": finished_step, **scalar_metric_items(periodic_metrics), "samples": sample_preds},
+        )
+        emit_metric_lines(periodic_metrics)
+        print(
+            f"  Periodic eval at step {finished_step}: eval_lawbench_avg={periodic_metrics.get('eval_lawbench_avg', 0):.4f}",
+            flush=True,
+        )
+        await start_next_background_periodic_eval_if_idle()
 
     final_loss = float("inf")
 
     step = start_step
-    if step > 0:
-        print(
-            "Resume bookkeeping: "
-            f"start_step={start_step} "
-            f"start_epoch={start_epoch_idx} "
-            f"start_batch={start_batch_idx} "
-            f"total_steps={total_steps}"
-        )
+    if step >= total_steps:
+        return {
+            "train_duration_seconds": 0.0,
+            "train_steps": float(step),
+            "train_total_steps": float(total_steps),
+        }
     train_start = time.time()
     for epoch_idx in range(start_epoch_idx, num_epochs):
-        shuffled = shuffled_train_rows_for_epoch(
-            train_rows,
-            seed=int(args.seed),
-            epoch_idx=epoch_idx,
-        )
+        await collect_background_periodic_eval_if_done()
+        shuffled = shuffled_train_rows_for_epoch(train_rows, seed=int(args.seed), epoch_idx=epoch_idx)
         batch_start_idx = start_batch_idx if epoch_idx == start_epoch_idx else 0
         for batch_idx in range(batch_start_idx, n_batches):
+            await collect_background_periodic_eval_if_done()
             if max_steps is not None and step >= max_steps:
                 break
 
-            step_eval_metrics: dict[str, Any] | None = None
             step_start = time.time()
             learning_rate = base_lr * compute_lr_multiplier(lr_schedule, step, total_steps)
 
@@ -1691,23 +1870,25 @@ async def run_train(
                     else:
                         raise
 
-            fb_fn = getattr(training_client, "forward_backward_async", None)
-            if callable(fb_fn):
-                fwd_bwd_result = await resolve_api_result_async(fb_fn(datums, loss_fn="cross_entropy"))
-            else:
-                fwd_bwd_result = resolve_api_result(training_client.forward_backward(datums, loss_fn="cross_entropy"))
+            forward_backward_fn = getattr(training_client, "forward_backward_async", None)
+            if not callable(forward_backward_fn):
+                raise RuntimeError("Training client must expose forward_backward_async")
+            fwd_bwd_result = await resolve_api_result_async(
+                forward_backward_fn(datums, loss_fn="cross_entropy")
+            )
+
+            optim_step_fn = getattr(training_client, "optim_step_async", None)
+            if not callable(optim_step_fn):
+                raise RuntimeError("Training client must expose optim_step_async")
+            optim_step_result = await resolve_api_result_async(
+                optim_step_fn(types.AdamParams(learning_rate=learning_rate, grad_clip_norm=grad_clip_norm))
+            )
 
             final_loss, total_weight = compute_mean_nll(fwd_bwd_result, datums)
             if total_weight == 0:
                 print("  warning: no valid loss weights in this batch")
 
             num_loss_tokens = int(total_weight)
-
-            optim_fn = getattr(training_client, "optim_step_async", None)
-            if callable(optim_fn):
-                optim_step_result = await resolve_api_result_async(optim_fn(types.AdamParams(learning_rate=learning_rate)))
-            else:
-                optim_step_result = resolve_api_result(training_client.optim_step(types.AdamParams(learning_rate=learning_rate)))
 
             step += 1
             step_time = time.time() - step_start
@@ -1741,22 +1922,14 @@ async def run_train(
                     print(f"  Checkpoint at step {step}: {', '.join(details)}")
 
             if eval_every > 0 and step % eval_every == 0:
-                sampler = await save_weights_for_sampling(training_client)
-                _, periodic_predictions, periodic_metrics = await run_eval(
-                    sampler,
-                    tokenizer,
-                    periodic_eval_rows,
-                    args,
+                periodic_sampler = await save_weights_for_sampling(training_client)
+                pending_periodic_eval_spec = (step, periodic_sampler)
+                print(
+                    f">> periodic_eval_queued step={step}/{total_steps} queued_total="
+                    f"{int(pending_periodic_eval_spec is not None) + (1 if background_periodic_eval_task is not None else 0)}",
+                    flush=True,
                 )
-                step_eval_metrics = periodic_metrics
-                emit_metric_lines(periodic_metrics)
-                sample_preds = [
-                    {k: v for k, v in p.items()
-                     if k in ("id", "prediction", "correct", "expected", "assistant_text")}
-                    for p in periodic_predictions[:PERIODIC_EVAL_SAMPLE_COUNT]
-                ]
-                append_jsonl(log_path / "eval" / "periodic.jsonl", {"step": step, **scalar_metric_items(periodic_metrics), "samples": sample_preds})
-                print(f"  Periodic eval at step {step}: eval_lawbench_avg={periodic_metrics.get('eval_lawbench_avg', 0):.4f}")
+                await start_next_background_periodic_eval_if_idle()
 
             step_record: dict[str, Any] = {
                 "step": step,
@@ -1774,13 +1947,11 @@ async def run_train(
             optim_metrics = getattr(optim_step_result, "metrics", None)
             if isinstance(optim_metrics, dict):
                 merge_optimizer_metrics_into_step_record(step_record, optim_metrics)
-            if step_eval_metrics is not None:
-                merge_eval_metrics_into_step_record(step_record, step_eval_metrics)
             if train_metrics_enabled and should_record_train_metrics_row(
                 step,
                 total_steps,
                 train_metrics_every,
-                has_merged_eval=step_eval_metrics is not None,
+                has_merged_eval=False,
             ):
                 append_jsonl(train_metrics_path, step_record)
             if train_metrics_enabled:
@@ -1795,17 +1966,20 @@ async def run_train(
                         tokenizer=tokenizer,
                     ),
                 )
-            eval_suffix = ""
-            if step_eval_metrics is not None:
-                eval_suffix = f" test/eval_lawbench_avg={float(step_eval_metrics.get('eval_lawbench_avg', 0)):.4f}"
             if should_print_train_step(step, total_steps, train_print_every):
                 print(
                     f"  Step {step}/{total_steps} ({progress:.0%}): "
                     f"loss={final_loss:.4f} lr={learning_rate:.6f} "
-                    f"tok/s={tokens_per_sec:.0f} step_time={step_time:.1f}s{eval_suffix}"
+                    f"tok/s={tokens_per_sec:.0f} step_time={step_time:.1f}s"
                 )
         if max_steps is not None and step >= max_steps:
             break
+
+    await collect_background_periodic_eval_if_done()
+    while background_periodic_eval_task is not None or pending_periodic_eval_spec is not None:
+        if background_periodic_eval_task is not None and not background_periodic_eval_task.done():
+            await asyncio.wait([background_periodic_eval_task], timeout=60.0)
+        await collect_background_periodic_eval_if_done()
 
     train_duration = time.time() - train_start
     log_path.mkdir(parents=True, exist_ok=True)
@@ -1985,11 +2159,6 @@ async def main_async() -> int:
     random.seed(args.seed)
     log_path = Path(args.log_path)
     load_checkpoint_path = str(getattr(args, "load_checkpoint_path", "") or "").strip()
-    if args.eval_only and load_checkpoint_path:
-        raise RuntimeError(
-            "--load-checkpoint-path is training-only; "
-            "use --base-model with a recorded sampler_path for --eval-only"
-        )
     if args.dry_run and load_checkpoint_path:
         raise RuntimeError("--load-checkpoint-path is ignored under --dry-run")
 
@@ -2059,11 +2228,6 @@ async def main_async() -> int:
     # ---- Run directory + console.log ----
     started_at = time.time()
     run_dir = prepare_run_dir(log_path)
-    # Automatic same-run resume: scan the current --log-path/train/checkpoints.jsonl
-    # for the latest row that carries a resumable state_path. Compute this BEFORE
-    # opening console.log so the console can be opened in append mode when a
-    # resumable checkpoint is present, and before creating the training client so
-    # the restored state_path can be passed in.
     resume_checkpoint = get_last_resumable_checkpoint(run_dir) if not args.eval_only else None
     validate_resume_contract(run_dir, args, resume_checkpoint=resume_checkpoint)
     resume_state_path = (
@@ -2102,15 +2266,45 @@ async def main_async() -> int:
         include_append_streams=metadata_includes_append_streams,
     )
 
+    owned_service_clients: list[Any] = []
+    service_client: Any | None = None
     try:
         # ---- Service client ----
         api_key = (os.environ.get("MINT_API_KEY") or "").strip()
         if not api_key:
             raise RuntimeError(f"Missing MINT_API_KEY in {EXPERIMENT_DIR / '.env'} or environment")
         service_client = create_service_client(timeout=args.mint_timeout)
+        owned_service_clients.append(service_client)
+
+        async def fresh_sampling_client_factory(model_or_sampler: str) -> Any:
+            fresh_service_client = create_service_client(timeout=args.mint_timeout)
+            owned_service_clients.append(fresh_service_client)
+            return await create_sampling_client(fresh_service_client, model_or_sampler)
+
+        async def fresh_training_client_factory() -> Any:
+            fresh_service_client = create_service_client(timeout=args.mint_timeout)
+            owned_service_clients.append(fresh_service_client)
+            return await create_training_client(
+                fresh_service_client,
+                args,
+                resume_state_path=None,
+            )
         # ---- Eval-only (sampling client only, no LoRA) ----
         if args.eval_only:
-            sampler = await create_sampling_client(service_client, args.base_model)
+            if load_checkpoint_path:
+                print(f"Eval-only with checkpoint: creating training client to load weights...")
+                training_client = await create_training_client(
+                    service_client, args, resume_state_path=None,
+                )
+                await load_training_state(training_client, load_checkpoint_path)
+                print(f"Loaded weights from: {load_checkpoint_path}")
+                sampler_path = await save_sampler_checkpoint(training_client, "eval-only-sampler")
+                if not sampler_path:
+                    raise RuntimeError("Failed to create sampler from checkpoint weights")
+                print(f"Created sampler: {sampler_path}")
+                sampler = await create_sampling_client(service_client, sampler_path)
+            else:
+                sampler = await create_sampling_client(service_client, args.base_model)
             tokenizer = get_tokenizer(sampler, args.base_model)
             total_eval_tasks = len(group_eval_rows_by_task(eval_rows))
             progress_eval_examples = [
@@ -2126,6 +2320,7 @@ async def main_async() -> int:
                 tokenizer,
                 eval_rows,
                 args,
+                sampler_factory=lambda: fresh_sampling_client_factory(args.base_model),
                 on_task_complete=lambda partial_predictions, partial_task_records, completed_task_id: persist_eval_progress(
                     run_dir,
                     args=args,
@@ -2223,7 +2418,33 @@ async def main_async() -> int:
             sampler = await create_sampling_client(service_client, sampler_path)
         else:
             sampler = await save_weights_for_sampling(training_client)
-        eval_examples, predictions, eval_metrics = await run_eval(sampler, tokenizer, eval_rows, args)
+        total_eval_tasks = len(group_eval_rows_by_task(eval_rows))
+        progress_eval_examples = [
+            eval_example_artifact_row(
+                row,
+                messages=build_eval_messages(row),
+                example_id=extract_row_id(row, fallback=f"example-{index}"),
+            )
+            for index, row in enumerate(eval_rows, start=1)
+        ]
+        eval_examples, predictions, eval_metrics = await run_eval(
+            sampler,
+            tokenizer,
+            eval_rows,
+            args,
+            on_task_complete=lambda partial_predictions, partial_task_records, completed_task_id: persist_eval_progress(
+                run_dir,
+                args=args,
+                eval_examples=progress_eval_examples,
+                predictions=partial_predictions,
+                task_records=partial_task_records,
+                completed_task_id=completed_task_id,
+                total_task_count=total_eval_tasks,
+                eval_data=str(eval_path),
+                overlap=overlap,
+                started_at=started_at,
+            ),
+        )
 
         write_outputs(
             run_dir,
@@ -2266,6 +2487,8 @@ async def main_async() -> int:
         sys.stdout = original_stdout
         sys.stderr = original_stderr
         console_log_handle.close()
+        for owned_service_client in reversed(owned_service_clients):
+            close_service_client_quietly(owned_service_client)
 
 
 def main() -> int:

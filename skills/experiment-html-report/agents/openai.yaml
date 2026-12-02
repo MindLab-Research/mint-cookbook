@@ -1,0 +1,4 @@
+interface:
+  display_name: "Experiment HTML Report"
+  short_description: "Self-contained single-file HTML alignment page for one experiment"
+  default_prompt: "Build a single-file, self-contained HTML alignment page for the given experiment directory. Read the experiment's own bookkeeping (results.tsv, autoresearch_registry.md, eval/metrics.json, README.md) as the source of truth and never invent numbers; if two sources disagree, surface the conflict instead of picking one. Write a Markdown source then render HTML from it using the skeleton-then-incremental-fill workflow (one section per Edit) so the write never stalls. Include big-number result cards, a recipe-frontier table, a research-line frontier table, and sharp-edges — with minimal inline JS for sortable/filterable tables only. Defer plotted curves to paper-experiment-figures."

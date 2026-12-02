@@ -19,7 +19,7 @@ AIME_2024_DATASET = "Maxwell-Jia/AIME_2024"
 AIME_2025_DATASET = "MathArena/aime_2025"
 AIME_2026_DATASET = "MathArena/aime_2026"
 DAPO_SOURCE = DAPO_DATASET
-DEFAULT_MIRROR_BASE = os.environ.get("HF_ENDPOINT", "https://hf-mirror.com").rstrip("/")
+DEFAULT_MIRROR_BASE = os.environ.get("HF_ENDPOINT", "https://huggingface.co").rstrip("/")
 DAPO_RAW_PATH = f"/datasets/{DAPO_DATASET}/resolve/main/data/dapo-math-17k.parquet"
 REQUEST_HEADERS = {
     "User-Agent": "mint-cookbook-dapo-aime-data-bootstrap/1.0",
@@ -253,6 +253,11 @@ def materialize_eval(data_dir: Path, mirror_base: str, force_download: bool, loc
 
         if should_reuse_local(raw_path, force_download):
             print(f"Reusing local {spec.dataset} raw file from {raw_path}", flush=True)
+        elif local_only and output_path.exists() and not force_download:
+            eval_rows = load_jsonl(output_path)
+            smoke_rows.extend(take_prefix_rows(eval_rows, EVAL_SMOKE_ROWS_PER_DATASET))
+            print(f"Reusing local materialized {spec.dataset} eval from {output_path}", flush=True)
+            continue
         else:
             require_local_or_downloadable(raw_path, local_only, f"{spec.dataset} raw file")
             source_url = join_url(mirror_base, spec.raw_path)

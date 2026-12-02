@@ -51,6 +51,12 @@ answer_extraction:
   training: Use the same path as evaluation: strip stop tokens, read the last parseable `Answer: ...` occurrence as the structured final answer, then apply the shared lightweight LaTeX normalization path.
   evaluation: Shares the exact same extraction and normalization path as RL reward shaping, including stop-token stripping, last-`Answer: ...` occurrence extraction, lightweight LaTeX normalization, and conservative fallback behavior.
 
+overlap_audit:
+  rule: train and eval come from independent upstream corpora and must stay disjoint.
+  train_corpus: BytedTsinghua-SIA/DAPO-Math-17k (general competition-math training pool)
+  eval_corpora: AIME 2024/2025/2026 (Maxwell-Jia/AIME_2024, MathArena/aime_2025, MathArena/aime_2026)
+  rationale: the AIME year manifests are held-out competition sets that are not drawn from the DAPO-Math-17k pool, so there is no train/eval row sharing by construction. Keep train materialization (download_and_prepare.py) and eval materialization as separate pipelines; do not seed train rows from the AIME manifests.
+
 notes:
   - Keep `--eval-data` explicit in docs and automation: use `data/eval/smoke.jsonl` for `--dry-run`, `data/eval/aime2024.jsonl` for the frozen benchmark anchor, and the comma-separated year list only when you intentionally want one run to emit all three final eval snapshots.
   - `data/eval/smoke.jsonl` contains one prefix row each from `data/eval/aime2024.jsonl`, `data/eval/aime2025.jsonl`, and `data/eval/aime2026.jsonl`; `data/train/smoke.jsonl` remains the cheap train-side validation slice.

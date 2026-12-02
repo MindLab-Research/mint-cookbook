@@ -63,6 +63,7 @@ Later training references:
 - `scaffolds/profiles/sft.md`
 - `scaffolds/profiles/dpo.md`
 - `scaffolds/profiles/grpo.md`
+- `scaffolds/profiles/opsd.md`
 
 Do not generate `train.py` from skill-local `train_sft.py.template`, `train_rl.py.template`,
 or `train_custom.py.template`. Those patterns belong in the canonical scaffold and profiles.
@@ -76,14 +77,16 @@ When a user request changes **baseline** behavior (default artifacts, baseline e
 Keep this repo-level summary in mind when creating or updating experiments:
 
 - `scaffolds/` is the source of truth for repo-wide experiment templates, profiles, naming, and the full artifact naming contract for new experiments.
+- When reproducing a paper, GitHub repo, or any other external codebase, treat the upstream project as a method reference only. Rewrite the runnable experiment into the current `mint-cookbook` harness instead of copying the upstream repo layout, helper tree, wrapper stack, or notebook-first workflow.
 - Every experiment starts eval-first from the canonical single-file scaffold, then adds training only after `--dry-run` and `--eval-only` are stable.
 - Each experiment stays self-contained under `experiments/<name>/` and should not import helpers from another experiment.
-- `train.py` remains the readable source of truth, must support `--eval-only`, should support `--dry-run` when possible, and must emit `METRIC name=value` lines.
-- `uv run train.py --eval-only --eval-data <full_eval_path>` is the canonical benchmark entrypoint; `autoresearch.sh` is the canonical automation wrapper for the current practical line around that path.
+- `train.py` remains the readable source of truth, must support `--eval-only`, should support `--dry-run` when possible, must keep `--seed` defaulting to `42`, and must emit `METRIC name=value` lines.
+- `uv run train.py --eval-only --eval-data <full_eval_path>` is the canonical benchmark entrypoint; `autoresearch.sh` is the canonical automation wrapper for the current practical line around that path and should pass `--seed 42` unless the experiment deliberately overrides it.
 - Baseline scaffold outputs should stay small and readable: `run.json` (two-phase: `status:"running"` at start, `status:"completed"/"failed"` at end), `console.log` (TeeStream stdout+stderr mirror), and the `eval/` snapshot trio: `examples.jsonl`, `predictions.jsonl`, `metrics.json`. Smoke runs get an `artifacts/runs/latest` symlink via `prepare_run_dir`; formal runs do not. The canonical template's generic SFT path can optionally add the scaffold-owned `train/metrics.jsonl` / `eval/periodic.jsonl` / `train/checkpoints.jsonl` / `train/batches.jsonl` family via cadence flags; benchmark-specific long-run logging beyond that is deferred to `$new-experiment-plus`.
 - The default scaffold README flow is `Quickstart`, `Fast contract tests`, `Live smoke tests`, `Data`, `Current results`, `References`; start `Current results` with `Status: \`placeholder\`` until a checked run exists, then switch it to `Status: \`checked\`` only when the reported run is actually checked.
 - Even eval-only baselines count as measured runs in `README.md`: record the checked eval config, primary metric, and wall-clock timing together.
 - If a reusable contract changes, update the matching templates, docs, naming specs, profiles, skills, experiment docs, and `AGENTS.md` in the same commit.
+- **Environment setup**: Common issues are torch CUDA bloat (pin CPU wheels when remote-only), missing `.env` (copy from repo root `.env.example`), and transitive dependency import errors (check if actually needed via `--dry-run`). New experiments should follow the CPU torch pattern when remote-only, include `.env.example`, and add a quick self-check section to README.
 
 ## House style for scaffold code and docs
 
@@ -150,22 +153,27 @@ into a second generic template family.
 
 1. Parse the experiment name and benchmark scope from the user's request.
 2. Create `experiments/<name>/`.
-3. Materialize experiment files from the repo-level scaffold templates listed above.
-4. Start from `scaffolds/single_file_experiment/train.py.tpl` for every experiment.
-5. Always read `scaffolds/profiles/eval.md` first.
-6. If the benchmark uses tools or multi-turn episodes, keep that benchmark-specific loop logic local to the experiment while still starting from `scaffolds/profiles/eval.md`.
-7. Keep the required section order, helper names, and artifact names from the canonical scaffold.
-8. Keep data paths CLI-driven through `--train-data` and `--eval-data`. When the experiment keeps the standard split layout, pass `data/eval/smoke.jsonl` explicitly for `--dry-run` validation and `data/eval/full.jsonl` explicitly for the benchmark path instead of auto-filling them in code. Multi-dataset experiments may instead use documented dataset-family eval specs.
-9. Prefer the repo-wide data workflow for new experiments: use `data/eval/` plus `data/train/` for single-dataset layouts, or a documented dataset-family layout under `data/` when the experiment really spans multiple upstream datasets or benchmark suites. Preserve raw snapshots when local materialization is needed, keep download or snapshot scripts plus build or adjustment scripts under `data/`, and materialize smoke before full when a cheap slice exists.
-10. Keep `train.py` single-file and self-contained. Do not import helpers from another experiment.
-11. `train.py` must support `--eval-only`.
-12. `train.py` should support `--dry-run` whenever local data and prompt formatting can be validated without credentials.
-13. `train.py` must print `METRIC name=value` lines.
-14. Keep the scaffold-owned **baseline eval artifact set** (`run.json`, `console.log`, `eval/examples.jsonl`, `eval/predictions.jsonl`, `eval/metrics.json`) as the default readable snapshot for new experiments. The promoted generic SFT path may opt into `train/metrics.jsonl`, `eval/periodic.jsonl`, `train/checkpoints.jsonl`, and `train/batches.jsonl` via the scaffold cadence flags; benchmark-specific or heavier long-run logging still belongs to `$new-experiment-plus` (see `scaffolds/README.md` artifact contract).
-15. Keep generated scaffold docs concise, operational, and aligned with the canonical template wording, including the default README section flow and measured-run reporting convention.
-16. Update `experiments/README.md` only when the shared experiment index needs to mention the new experiment.
-17. Do not add SFT, DPO, or GRPO code until the eval contract, prompt shape, parser, grader, and metric are stable.
-18. If a reusable pattern emerges, promote it back into `scaffolds/` rather than creating skill-private drift.
+3. If the task comes from an external paper or repo, extract only the benchmark contract, method semantics, and data flow; do not carry over the upstream project structure.
+4. Materialize experiment files from the repo-level scaffold templates listed above.
+5. Start from `scaffolds/single_file_experiment/train.py.tpl` for every experiment.
+6. Always read `scaffolds/profiles/eval.md` first.
+7. If the benchmark uses tools or multi-turn episodes, keep that benchmark-specific loop logic local to the experiment while still starting from `scaffolds/profiles/eval.md`.
+8. **Render path decision:** choose the tokenization path based on conversation complexity (see `scaffolds/README.md` → *Render Paths*):
+   - **Path A (default):** single-turn or simple multi-turn without tool calls → use local `build_generation_prompt_tokens` with `tokenizer.apply_chat_template` + plain-text fallback. No extra dependencies.
+   - **Path B:** multi-turn agent conversations with tool calls, thinking tokens, or per-message loss control → add `tinker_cookbook` to `pyproject.toml` and use `get_renderer` + `conversation_to_datum`. Implement `build_chat_renderer(tokenizer, base_model)` locally.
+9. Keep the required section order, helper names, and artifact names from the canonical scaffold.
+10. Keep data paths CLI-driven through `--train-data` and `--eval-data`. When the experiment keeps the standard split layout, pass `data/eval/smoke.jsonl` explicitly for `--dry-run` validation and `data/eval/full.jsonl` explicitly for the benchmark path instead of auto-filling them in code. Multi-dataset experiments may instead use documented dataset-family eval specs.
+11. Prefer the repo-wide data workflow for new experiments: use `data/eval/` plus `data/train/` for single-dataset layouts, or a documented dataset-family layout under `data/` when the experiment really spans multiple upstream datasets or benchmark suites. Preserve raw snapshots when local materialization is needed, keep download or snapshot scripts plus build or adjustment scripts under `data/`, and materialize smoke before full when a cheap slice exists.
+12. Keep `train.py` single-file and self-contained. Do not import helpers from another experiment.
+13. `train.py` must support `--eval-only`.
+14. `train.py` should support `--dry-run` whenever local data and prompt formatting can be validated without credentials.
+15. `train.py` must expose `--seed` with default `42` and thread it into sampling or training randomness where applicable.
+16. `train.py` must print `METRIC name=value` lines.
+17. Keep the scaffold-owned **baseline eval artifact set** (`run.json`, `console.log`, `eval/examples.jsonl`, `eval/predictions.jsonl`, `eval/metrics.json`) as the default readable snapshot for new experiments. The promoted generic SFT path may opt into `train/metrics.jsonl`, `eval/periodic.jsonl`, `train/checkpoints.jsonl`, and `train/batches.jsonl` via the scaffold cadence flags; benchmark-specific or heavier long-run logging still belongs to `$new-experiment-plus` (see `scaffolds/README.md` artifact contract).
+18. Keep generated scaffold docs concise, operational, and aligned with the canonical template wording, including the default README section flow and measured-run reporting convention.
+19. Update `experiments/README.md` only when the shared experiment index needs to mention the new experiment.
+20. Do not add SFT, DPO, or GRPO code until the eval contract, prompt shape, parser, grader, and metric are stable.
+21. If a reusable pattern emerges, promote it back into `scaffolds/` rather than creating skill-private drift.
 
 ## Runtime naming policy
 
