@@ -184,7 +184,7 @@ False output:  ANSWER…                       ← 只监督答案
 - 工具参数是 JSON 字符串时先解析（含双层编码），每个 key 一个 DSML `parameter`。解析不成对象时，整段成为一个名为 `arguments` 的 parameter，不抛错。
 - 连续的 tool / user 合成一轮，中间用 `\n\n` 连接，tool 结果按上一轮调用顺序排列。
 - `latest_reminder`、非 action 的 task 标记、action 任务的 `<｜action｜>` 按编码器原样写。图片在字符串里仍是一个 `<｜deepseek_image｜>`，和 `encode_messages` 一致。`image_chunks=False`（默认）把占位符展开成文本 id，对齐 `inference/image_processor.py` 的 `prepare_vl_inputs`。展开后的 id 留在文本 chunk 里，`renderer.image_inputs` 按出现顺序记下 `start`、`patches`、`n_vit_h`、`n_vit_w`、`types`。这一路不产生 `ImageChunk`。`image_chunks=True` 是训练线格式：占位符留成一个 token，再换成 `ImageChunk`。只收用户消息里的 PNG / JPEG data URI。图片 span 的权重是 0。
-- 整段 prompt 一次 BPE。added token 只在正文以外匹配，所以预算行、空行、工具声明和相邻消息之间的合并与官方整段 `encode` 一致。角色标记、思考脚手架、EOS、图片占位符、工具声明和外壳上的 `｜DSML｜` 仍是一个 id。用户正文、system 正文、`reasoning_content`、tool 结果、工具名、参数名和参数值不匹配 added token。词表里 `special: false` 的 added token（`<think>`、`</think>`、`<｜User｜>`、`<｜Assistant｜>`、EOS、`｜DSML｜` 等）出现在这些字段里时都拆开。这些字面量所在的那一段 token id 不和整段 encode 对拍。和官方 token 对拍的步骤见 `official-token-audit.md`。
+- 整段 prompt 一次 BPE。added token 只在正文以外匹配，所以预算行、空行、工具声明和相邻消息之间的合并与官方整段 `encode` 一致。角色标记、思考脚手架、EOS、图片占位符、工具声明和外壳上的 `｜DSML｜` 仍是一个 id。用户正文、system 正文、`reasoning_content`、tool 结果、工具名、参数名和参数值不匹配 added token。词表里 `special: false` 的 added token（`<think>`、`</think>`、`<｜User｜>`、`<｜Assistant｜>`、EOS、`｜DSML｜` 等）出现在这些字段里时都拆开。这些字面量所在的那一段 token id 不和整段 encode 对拍。
 
 ### Mask
 
@@ -217,7 +217,7 @@ False output:  ANSWER…                       ← 只监督答案
 
 每次出现一张图就在 `renderer.mm_inputs` 追加一条，顺序与 token 里的图片一致，并带 `message_index`。同一张 PIL 在这一次渲染里只 preprocess 一次，后面的出现复用那份 `pixel_values` / `image_grid_thw`。`image_grid_thw` 必须是一行 `[t, h, w]`，乘积等于 `get_number_of_image_patches`。视频不写入 `mm_inputs`；每个抽样帧直接成为一个带 `expected_tokens` 的 `ImageChunk`，顺序就是视频时间顺序。渲染中途失败会清空 `mm_inputs`。
 
-视频默认最多抽取 8 帧，可在直接构造 `GLM53FlashRenderer` 时用 `video_max_frames` 调整；`video_jpeg_quality` 控制 JPEG 编码质量。HTTP(S) 视频 URL 使用 30 秒超时和 100 MiB 响应上限。图片 HTTP 只有 120 秒超时。SDK 只负责解码、均匀抽帧、RGB 转换和 JPEG 编码，不做模型特定的 resize、normalize 或 patch embedding；Server/Worker 仍用官方 processor 处理每个 `ImageChunk`。安装视频支持：`python -m pip install 'mindlab-toolkit[glm52-renderer,video]'`。
+视频默认最多抽取 8 帧，可在直接构造 `GLM53FlashRenderer` 时用 `video_max_frames` 调整；`video_jpeg_quality` 控制 JPEG 编码质量。HTTP(S) 视频 URL 使用 30 秒超时和 100 MiB 响应上限。图片 HTTP 只有 120 秒超时。SDK 只负责解码、均匀抽帧、RGB 转换和 JPEG 编码，不做模型特定的 resize、normalize 或 patch embedding；Server/Worker 仍用官方 processor 处理每个 `ImageChunk`。安装视频支持：`python -m pip install 'mint-render[video]'`。
 
 ---
 
@@ -238,7 +238,7 @@ False output:  ANSWER…                       ← 只监督答案
 残片提升和 suffix 是两条谓词：提升看「第一个 `</think>` 前有没有完整 `<think>`」；suffix 看「可见文本里有没有任一 think 标签」。`</think>` 并不包含子串 `<think>`。`</think>ANSWER` 先被提升，suffix 不会跑；只有残片拒绝（例如带 image）时，suffix 的 `</think>` 检查才挡住叠块。
 
 - 历史轮 think 块保留（`strip_thinking_from_history=False`）
-- 可见答案 **不** `strip()`（与 GLM 不同）
+- 可见文本与思考正文按官方模板 `|trim` 做 `strip()`（对齐官方 `content|trim` 与 `reasoning_content|trim`）
 - 畸形 ThinkingPart（`thinking` 非字符串）在渲染路径上抛 `RendererError`。`_assistant_header_suffix` 只看「有没有 thinking part」，不校验载荷
 
 ### Mask
@@ -293,7 +293,7 @@ True：`_mask_think_open` 只把 output 开头的 `<think>\n` 挪进 header。Fa
 | False 监督 | `ANSWER` | `ANSWER` |
 | True/False ids | 相同 | 相同 |
 
-（GLM 可见答案会 `strip()`；Qwen 不 strip。GLM 无结构时空块是 `<think></think>`，中间没有换行。）
+（GLM 可见答案会 `strip()`；Qwen 可见文本与思考正文同样按官方模板 `|trim` 做 `strip()`。GLM 无结构时空块是 `<think></think>`，中间没有换行。）
 
 ---
 
@@ -306,4 +306,4 @@ True：`_mask_think_open` 只把 output 开头的 `<think>\n` 挪进 header。Fa
 5. 生成 prompt 不得随 `supervise_reasoning` 变化。
 6. GLM 工具路径若有改动，与校验器对拍。
 7. Flash 无图序列必须与同输入的 `GLM52Renderer` 一致；有图用官方 `Glm5NextImageProcessor` 写出 `<|begin_of_image|>` + N 个 `<|image|>` + `<|end_of_image|>`，视频则断言有序的 `ImageChunk`，且 5.2 仍是 reminder。
-8. DeepSeek-V4.1-Flash 字符串占位符对齐 `encode_messages`。token 展开、类型和 patch 对齐 `prepare_vl_inputs`。无图时，除正文区间里的 added-token 字面量外，token 序列与官方整段 `encode` 一致。对拍步骤见 `official-token-audit.md`。
+8. DeepSeek-V4.1-Flash 字符串占位符对齐 `encode_messages`。token 展开、类型和 patch 对齐 `prepare_vl_inputs`。无图时，除正文区间里的 added-token 字面量外，token 序列与官方整段 `encode` 一致。

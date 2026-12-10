@@ -113,8 +113,8 @@ class Qwen3_5Renderer(Qwen3VLRenderer):
         return "" if has_think else "<think>\n\n</think>\n\n"
 
     def _format_thinking_text(self, thinking: str) -> str:
-        """Qwen3.5 uses newline-padded think blocks."""
-        return f"<think>\n{thinking}\n</think>\n\n"
+        """Qwen3.5 uses newline-padded think blocks with trimmed reasoning (``reasoning_content|trim``)."""
+        return f"<think>\n{thinking.strip()}\n</think>\n\n"
 
     def _to_openai_tool_arguments(self, arguments: str) -> str | dict:
         """Qwen3.5 chat template expects arguments as a mapping for |items."""

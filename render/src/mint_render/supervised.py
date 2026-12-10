@@ -135,7 +135,7 @@ def datum_from_model_input_weights(
 
     Example::
 
-        from tinker_cookbook.supervised.common import datum_from_model_input_weights
+        from mint_render import datum_from_model_input_weights
 
         datum = datum_from_model_input_weights(model_input, weights, max_length=2048)
         datum = datum_from_model_input_weights(
@@ -243,11 +243,10 @@ def conversation_to_datum(
 
     Example::
 
-        from mint_render import get_renderer, TrainOnWhat
-        from tinker_cookbook.tokenizer_utils import get_tokenizer
+        from mint_render import TrainOnWhat, get_renderer, get_tokenizer
 
-        tokenizer = get_tokenizer("Qwen/Qwen3-8B")
-        renderer = get_renderer("qwen3", tokenizer)
+        tokenizer = get_tokenizer("Qwen/Qwen3.5-4B")
+        renderer = get_renderer("MindLab/qwen35", tokenizer)
         messages = [
             {"role": "user", "content": "Hello"},
             {"role": "assistant", "content": "Hi there!"},

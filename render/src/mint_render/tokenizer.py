@@ -104,9 +104,9 @@ def get_tokenizer(model_name: str) -> Tokenizer:
 
     Example::
 
-        from tinker_cookbook.tokenizer_utils import get_tokenizer
+        from mint_render import get_tokenizer
 
-        tokenizer = get_tokenizer("Qwen/Qwen3-8B")
+        tokenizer = get_tokenizer("Qwen/Qwen3.5-4B")
         tokens = tokenizer.encode("Hello world")
     """
     # Check custom registry first (not cached, factory handles caching if needed)

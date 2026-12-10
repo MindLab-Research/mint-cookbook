@@ -353,7 +353,7 @@ class Qwen35ReasoningRenderer(Qwen3_5Renderer):
         # build_generation_prompt ([248068, 198]). Official completed-empty is
         # "<think>\n\n</think>\n\n" ([248068, 271]) — that form stays on the
         # False / no-structure path via _assistant_header_suffix, not here.
-        if not thinking:
+        if not thinking.strip():
             return "<think>\n</think>\n\n"
         return super()._format_thinking_text(thinking)
 
@@ -393,8 +393,9 @@ class Qwen35ReasoningRenderer(Qwen3_5Renderer):
     def _rendered_think_block(self, promoted: dict[str, Any]) -> str:
         """The exact ``<think>...</think>`` text upstream will emit for ``promoted``.
 
-        One formatted block per ThinkingPart, concatenated. The reasoning string
-        is not stripped: render does not strip, so the mask prefix must not either.
+        One formatted block per ThinkingPart, concatenated. Both rendering and
+        masking delegate to ``_format_thinking_text`` (which trims reasoning to
+        match the official Qwen3.5 ``reasoning_content|trim`` template).
         """
         texts = _thinking_part_texts(promoted.get("content"))
         if not texts:

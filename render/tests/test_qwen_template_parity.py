@@ -78,6 +78,54 @@ def test_user_and_assistant_text_is_trimmed():
     assert "  answer" not in text
 
 
+def test_reasoning_content_is_trimmed_like_official_template():
+    text = _render(
+        [
+            {"role": "user", "content": "q"},
+            {
+                "role": "assistant",
+                "reasoning_content": "\n  step 1\n  ",
+                "content": "  answer  ",
+            },
+        ]
+    )
+    assert "<think>\nstep 1\n</think>\n\nanswer<|im_end|>" in text
+
+    whitespace_only = _render(
+        [
+            {"role": "user", "content": "q"},
+            {
+                "role": "assistant",
+                "reasoning_content": " \n ",
+                "content": "answer",
+            },
+        ]
+    )
+    assert "<think>\n</think>\n\nanswer<|im_end|>" in whitespace_only
+
+
+def test_top_level_exports():
+    import mint_render
+
+    for name in (
+        "DataValidationError",
+        "RendererError",
+        "compute_mean_nll",
+        "get_image_processor",
+        "get_registered_renderer_names",
+        "get_registered_tokenizer_names",
+        "get_renderer",
+        "get_tokenizer",
+        "is_renderer_registered",
+        "is_tokenizer_registered",
+        "register_renderer",
+        "register_tokenizer",
+        "unregister_renderer",
+        "unregister_tokenizer",
+    ):
+        assert hasattr(mint_render, name), f"missing export: {name}"
+
+
 def test_consecutive_tool_responses_share_one_user_block():
     text = _render(
         [

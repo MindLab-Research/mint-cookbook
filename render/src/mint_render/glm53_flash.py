@@ -491,7 +491,7 @@ def _decode_video_frames(source: str | bytes, max_frames: int) -> list[Any]:
     except ImportError as exc:
         raise RendererError(
             "video inputs require PyAV; install "
-            "mindlab-toolkit[video]"
+            "mint-render[video]"
         ) from exc
 
     def open_container() -> Any:

@@ -593,13 +593,13 @@ def test_false_leftover_trims_answer_like_the_template():
     ids_false, w_false = _supervised_ids_weights(False, messages)
     tok = _QwenCharTokenizer()
     assert ids_true == ids_false
-    # The leftover answer starts with newlines. content|trim drops them.
-    assert "<think>\nREASON\n\n</think>\n\nANSWER" in tok.decode(ids_true)
+    # Both reasoning_content|trim and content|trim drop surrounding newlines.
+    assert "<think>\nREASON\n</think>\n\nANSWER" in tok.decode(ids_true)
     assert tok.decode([t for t, w in zip(ids_false, w_false) if w == 1.0]) == (
         "ANSWER<|im_end|>"
     )
     assert tok.decode([t for t, w in zip(ids_true, w_true) if w == 1.0]) == (
-        "REASON\n\n</think>\n\nANSWER<|im_end|>"
+        "REASON\n</think>\n\nANSWER<|im_end|>"
     )
 
 
