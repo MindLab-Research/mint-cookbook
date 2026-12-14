@@ -48,7 +48,7 @@ The platform owns per-model installation URLs. Empty/latest means official main,
 
 ## CI integration
 
-The render workflow checks tests and builds the wheel. After render changes reach main it dispatches `mindverse-ltd/mint-recursive-service`'s `ci.yml` on alpha with the exact cookbook SHA. That repository pins and locks the dependency, preserves a tagged source snapshot, checks/builds the utility, then updates its alpha module through the existing deployment API.
+The render workflow checks tests and builds the wheel. After changes reach main it dispatches `mindverse-ltd/mint-recursive-service`'s `ci.yml` on alpha with the exact cookbook SHA. That repository pins and locks the dependency, preserves a tagged source snapshot, checks/builds the utility, then updates its alpha module through the existing deployment API.
 
 One-time setup: maintainers must set `COOKBOOK_DEPLOY_TOKEN` here with Actions write permission on the private target repository. There, configure `UTILITY_DEPLOY_TARGET_ALPHA` (deployment target ID) and optionally `UTILITY_ALPHA_MODULE_NAME`; existing `GCP_SA_KEY` and `DEPLOYMENT_CALLBACK_TOKEN` are reused. No production update is dispatched by this workflow.
 
