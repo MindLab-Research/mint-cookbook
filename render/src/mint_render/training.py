@@ -353,8 +353,29 @@ def build_datum(
 
 _EFFORT_BUDGETS = {50: "low", 75: "high", 100: "max"}
 
+def reasoning_effort_label(value: str | int) -> str:
+    """具名预算统一使用该渲染库的档位名，其他预算保留十进制。"""
+    return _EFFORT_BUDGETS.get(value, str(value)) if type(value) is int else value
+
+
+def renderer_reasoning_effort(renderer: Any) -> str | None:
+    """返回渲染器的默认思考档位；没有该能力时返回 None。"""
+    if getattr(renderer, "enable_thinking", True) is False:
+        return "none"
+    if not hasattr(renderer, "reasoning_effort"):
+        return None
+    effort = renderer.reasoning_effort
+    if effort is None:
+        return "none"
+    return reasoning_effort_label(effort).strip().lower()
+
+
+def supports_row_reasoning_effort(renderer: Any) -> bool:
+    return callable(getattr(renderer, "reasoning_effort_scope", None))
+
+
 def declared_reasoning_effort(row: dict[str, Any]) -> str | int | None:
-    """与训练包 sft/preflight.declared_reasoning_effort 保持一致。"""
+    """解析行与模板参数中的思考档位，拒绝冲突声明。"""
     values: list[Any] = [row.get("reasoning_effort")]
     kwargs = row.get("chat_template_kwargs")
     if isinstance(kwargs, dict):
@@ -400,8 +421,9 @@ def reasoning_effort_scope(renderer: Any, effort: str | int | None, messages: li
     scope = getattr(renderer, "reasoning_effort_scope", None)
     if callable(scope):
         return scope(effort)
-    fixed = getattr(renderer, "reasoning_effort", None)
-    fixed = _EFFORT_BUDGETS.get(fixed, fixed) if type(fixed) is int else fixed
-    if fixed is None or str(fixed).strip().lower() != str(effort):
-        raise RowInvalidError(f"reasoning_effort={effort} does not match the effort this model trains with ({fixed or 'fixed'})")
+    if not isinstance(effort, str):
+        raise RowInvalidError(f"reasoning_effort must be a non-empty string, got {effort!r}")
+    fixed = renderer_reasoning_effort(renderer)
+    if fixed is not None and fixed != effort:
+        raise RowInvalidError(f"reasoning_effort={effort} does not match the effort {fixed} this model trains with")
     return nullcontext()

@@ -54,3 +54,21 @@ def test_unknown_preview_model_has_stable_error():
         render_row({"messages": []}, RenderOptions("vendor/unknown"))
     assert exc.value.status == 422
     assert exc.value.code == "base_model_unsupported"
+
+
+def test_reasoning_capabilities_and_validation_are_shared():
+    from types import SimpleNamespace
+    from mint_render.training import reasoning_effort_label, renderer_reasoning_effort, reasoning_effort_scope, RowInvalidError
+    assert reasoning_effort_label(75) == "high"
+    renderer = SimpleNamespace(reasoning_effort=75)
+    assert renderer_reasoning_effort(renderer) == "high"
+    with reasoning_effort_scope(renderer, "high", []):
+        pass
+    with pytest.raises(RowInvalidError):
+        reasoning_effort_scope(renderer, "low", [])
+    renderer.enable_thinking = False
+    assert renderer_reasoning_effort(renderer) == "none"
+    with reasoning_effort_scope(renderer, "none", []):
+        pass
+    with reasoning_effort_scope(SimpleNamespace(), "custom", []):
+        pass
