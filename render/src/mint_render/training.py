@@ -367,7 +367,7 @@ def renderer_reasoning_effort(renderer: Any) -> str | None:
     effort = renderer.reasoning_effort
     if effort is None:
         return "none"
-    return reasoning_effort_label(effort).strip().lower()
+    return str(reasoning_effort_label(effort)).strip().lower()
 
 
 def supports_row_reasoning_effort(renderer: Any) -> bool:

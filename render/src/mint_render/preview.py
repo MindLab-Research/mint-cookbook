@@ -15,7 +15,7 @@ from mint_render.source import source_revision
 from mint_render.supervised import mask_nontext_weights
 from mint_render.training import (
     RowInvalidError, apply_tool_prefix, base_supervision_policy, declared_reasoning_effort,
-    reasoning_effort_scope, require_loss_mask, stamp_message_supervision,
+    reasoning_effort_scope, renderer_reasoning_effort, supports_row_reasoning_effort, require_loss_mask, stamp_message_supervision,
 )
 
 TRAIN_ON_WHAT_CHOICES = ("all_assistant_messages", "last_assistant_message", "all_messages", "follow_loss_mask")
@@ -140,7 +140,10 @@ def render_row(row: Any, opts: RenderOptions) -> dict[str, Any]:
             raise
         except Exception as exc:  # noqa: BLE001 - 渲染器拒绝这一行（RendererError 等），原因给用户看（训练包 preflight 同口径）
             raise RenderRequestError(422, "render_failed", f"{type(exc).__name__}: {exc}") from exc
-    return _result(route, renderer_name, opts, effort, total, weights, segments, aligned, truncated)
+    result = _result(route, renderer_name, opts, effort, total, weights, segments, aligned, truncated)
+    if effort is not None and not supports_row_reasoning_effort(renderer) and renderer_reasoning_effort(renderer) is None:
+        result["warnings"].append("This renderer does not expose reasoning effort; the declared value is not applied.")
+    return result
 
 
 def _result(route: RenderModel, renderer_name: str, opts: RenderOptions, effort: str | int | None,

@@ -66,6 +66,7 @@ def test_reasoning_capabilities_and_validation_are_shared():
         pass
     with pytest.raises(RowInvalidError):
         reasoning_effort_scope(renderer, "low", [])
+    assert renderer_reasoning_effort(SimpleNamespace(reasoning_effort=0.9)) == "0.9"
     renderer.enable_thinking = False
     assert renderer_reasoning_effort(renderer) == "none"
     with reasoning_effort_scope(renderer, "none", []):
