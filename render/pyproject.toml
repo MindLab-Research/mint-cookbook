@@ -48,3 +48,6 @@ testpaths = ["tests"]
 markers = [
     "integration: tests that need an external reference checkout",
 ]
+
+[tool.hatch.build.targets.wheel.force-include]
+"src/mint_render/tokenizers.lock.json" = "mint_render/tokenizers.lock.json"
