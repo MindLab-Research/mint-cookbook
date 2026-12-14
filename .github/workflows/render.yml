@@ -1,0 +1,42 @@
+name: Render library
+
+on:
+  pull_request:
+    branches: [main]
+    paths: ['render/**', '.github/workflows/render.yml']
+  push:
+    branches: [main]
+    paths: ['render/**', '.github/workflows/render.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: render
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          python-version: '3.11'
+      - run: uv sync --locked --extra test --extra tinker
+      - run: uv run --frozen --extra test --extra tinker pytest -q
+      - run: uv build --wheel
+
+  update-utility:
+    if: github.event_name == 'push'
+    needs: check
+    runs-on: ubuntu-latest
+    steps:
+      - name: Trigger utility dependency build and deployment
+        env:
+          GH_TOKEN: ${{ secrets.COOKBOOK_DEPLOY_TOKEN }}
+          COOKBOOK_REVISION: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          : "${GH_TOKEN:?Configure COOKBOOK_DEPLOY_TOKEN with Actions write permission on mint-recursive-service}"
+          gh workflow run ci.yml --repo mindverse-ltd/mint-recursive-service --ref alpha \
+            --field cookbook_revision="$COOKBOOK_REVISION"

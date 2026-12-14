@@ -74,8 +74,20 @@ from mint_render.tokenizer import (
     register_tokenizer,
     unregister_tokenizer,
 )
+from mint_render.models import (
+    RenderModel,
+    get_model_renderer,
+    load_model_tokenizer,
+    resolve_model,
+    supported_models,
+)
 
 __all__ = [
+    "RenderModel",
+    "get_model_renderer",
+    "load_model_tokenizer",
+    "resolve_model",
+    "supported_models",
     "ContentPart",
     "DEEPSEEK_V4_1_FLASH_DISABLE_THINKING_RENDERER",
     "DEEPSEEK_V4_1_FLASH_RENDERER",

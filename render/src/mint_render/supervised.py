@@ -256,5 +256,15 @@ def conversation_to_datum(
     model_input, weights = renderer.build_supervised_example(
         conversation, train_on_what=train_on_what
     )
+    mask_nontext_weights(model_input, weights)
     return datum_from_model_input_weights(model_input, weights, max_length, reduction=reduction)
+
+
+def mask_nontext_weights(model_input: tinker.ModelInput, weights: torch.Tensor) -> None:
+    """图像等非文本位置统一不参与 next-token loss。"""
+    offset = 0
+    for chunk in model_input.chunks:
+        if chunk.type != "encoded_text":
+            weights[offset : offset + chunk.length] = 0
+        offset += chunk.length
 

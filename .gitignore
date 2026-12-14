@@ -93,3 +93,6 @@ LOCAL.md
 *.ideas.md
 **/tests/wip/
 experiments/lawbench/third_party/lawbench_official/evaluation/.official_scorer.lock
+
+# 渲染包的固定 tokenizer 资产是公共运行契约。
+!render/src/mint_render/tokenizers.lock.json

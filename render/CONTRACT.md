@@ -307,3 +307,9 @@ True：`_mask_think_open` 只把 output 开头的 `<think>\n` 挪进 header。Fa
 6. GLM 工具路径若有改动，与校验器对拍。
 7. Flash 无图序列必须与同输入的 `GLM52Renderer` 一致；有图用官方 `Glm5NextImageProcessor` 写出 `<|begin_of_image|>` + N 个 `<|image|>` + `<|end_of_image|>`，视频则断言有序的 `ImageChunk`，且 5.2 仍是 reminder。
 8. DeepSeek-V4.1-Flash 字符串占位符对齐 `encode_messages`。token 展开、类型和 patch 对齐 `prepare_vl_inputs`。无图时，除正文区间里的 added-token 字面量外，token 序列与官方整段 `encode` 一致。
+
+## Platform model binding
+
+`resolve_model`, `load_model_tokenizer`, and `get_model_renderer` provide the shared model dispatch API. Model-specific normalization and render selection live in this distribution. Training and HTTP preview use the same tool-prefix, reasoning, loss-mask and non-text masking rules. Neither API declares training availability or a fixed model context limit; actual limits come from the training engine. Preview only enforces an explicit caller `max_length`.
+
+`preview.render_row` returns the existing token/segment preview contract and records the installed source revision. `preview.warmup_model` validates and loads a binding; `preview.supported_models` reports render support. Errors carry HTTP status and stable code through `RenderRequestError`; consumers may adapt transport envelopes without reimplementing rendering.
