@@ -113,9 +113,9 @@ def render_row(row: Any, opts: RenderOptions) -> dict[str, Any]:
     validate_options(opts)
     if not isinstance(row, dict):
         raise RenderRequestError(422, "row_invalid", "row must be a JSON object")
-    route = resolve_model(opts.base_model)
     # 冷加载（tokenizer / renderer）不占渲染锁：lru_cache 内部可并发初始化同一项，代价只是重复加载一次
     renderer_name, renderer, tokenizer = _load_renderer(opts.base_model, opts.train_on_cot)
+    route = resolve_model(opts.base_model)
 
     try:
         effort = declared_reasoning_effort(row)

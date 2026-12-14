@@ -46,3 +46,11 @@ def test_real_tokenizer_training_preview_parity(policy, train_on_cot):
     assert datum.model_input.length + 1 == preview["stats"]["total_tokens"]
     assert sum(datum.loss_fn_inputs["weights"].tolist()) == preview["stats"]["supervised_tokens"]
     assert preview["attribution"] == "renderer-structure"
+
+
+def test_unknown_preview_model_has_stable_error():
+    from mint_render.preview import RenderRequestError
+    with pytest.raises(RenderRequestError) as exc:
+        render_row({"messages": []}, RenderOptions("vendor/unknown"))
+    assert exc.value.status == 422
+    assert exc.value.code == "base_model_unsupported"
