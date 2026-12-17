@@ -1,1 +1,0 @@
-"""Instore quality checking package."""

@@ -1,3 +1,0 @@
-Vendored from https://github.com/open-compass/LawBench
-Branch/ref: main
-Fetched for official scorer integration.

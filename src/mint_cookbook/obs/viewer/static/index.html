@@ -1,0 +1,42 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="color-scheme" content="light dark" />
+    <!-- offline-policy -->
+    <title>MinT Cookbook / Viewer</title>
+    <link rel="stylesheet" href="style.css" />
+    <script src="app.js" defer></script>
+  </head>
+  <body>
+    <a href="#main" id="skip">Skip to the run</a>
+    <header>
+      <div class="wrap bar">
+        <div class="brand" translate="no">MinT Cookbook</div>
+        <span class="slash" aria-hidden="true"></span>
+        <div class="brand light">Viewer</div>
+        <span class="select run-select"><select id="run" aria-label="Run" translate="no"></select></span>
+        <details id="compare" class="menu">
+          <summary class="btn" id="compare-label">Compare</summary>
+          <div class="menu-list" id="compare-list"></div>
+        </details>
+        <div class="grow"></div>
+        <span id="fresh"></span>
+        <button id="auto" class="btn" data-act="auto" aria-pressed="true">Auto refresh</button>
+        <button id="refresh" class="btn icon" data-act="refresh" title="Refresh now" aria-label="Refresh now">
+          &#8635;
+        </button>
+        <button id="theme" class="btn" data-act="theme" title="Switch theme" aria-label="Switch theme">Theme</button>
+      </div>
+      <div class="wrap"><nav id="tabs" aria-label="Views"></nav></div>
+    </header>
+    <main class="wrap" id="main" tabindex="-1">
+      <div id="alert" role="status" hidden></div>
+      <section id="page"><div class="empty">Reading runs&hellip;</div></section>
+      <footer><span>MinT Cookbook / read-only viewer</span><span id="foot"></span></footer>
+    </main>
+    <div id="tip" role="tooltip" hidden></div>
+    <div id="toast" role="status" hidden></div>
+  </body>
+</html>

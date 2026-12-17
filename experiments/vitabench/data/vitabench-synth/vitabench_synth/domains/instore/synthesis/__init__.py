@@ -1,1 +1,0 @@
-"""Instore synthesis package."""

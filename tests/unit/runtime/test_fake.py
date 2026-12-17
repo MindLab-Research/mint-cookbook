@@ -1,0 +1,458 @@
+"""runtime.fake: the offline backend keeps the native SDK's names and MinT's measured wire constraints.
+
+Each refusal below was first hit on a real machine. The fake exists so the same mistake fails offline.
+"""
+
+from __future__ import annotations
+
+import inspect
+import math
+from types import SimpleNamespace
+
+import mind_recursive as mr
+import pytest
+
+from mint_cookbook.runtime import fake
+from mint_cookbook.runtime.client import PlainDatum, to_sdk_datum
+from mint_cookbook.runtime.fake import (
+    FakeBadRequestError,
+    FakeLoraTrainer,
+    FakeNotFoundError,
+    FakeRequestFailedError,
+    FakeSampler,
+    FakeServiceClient,
+)
+
+MODEL = "fake-model"
+
+
+def datum(**overrides) -> PlainDatum:
+    inputs = {"target_tokens": [4, 5, 6], "weights": [0.0, 1.0, 1.0], "advantages": [0.0, 1.0, 1.0],
+              "logprobs": [0.0, -1.0, -1.0]}
+    inputs.update(overrides)
+    return PlainDatum([3, 4, 5], {key: value for key, value in inputs.items() if value is not None})
+
+
+def head_datum(ids=None, lps=None) -> PlainDatum:
+    return datum(sampler_topk_token_ids=ids or [[0, 1], [5, 9], [6, 9]],
+                 sampler_topk_logprobs=lps or [[-1.0, -2.0], [-0.7, -1.2], [-0.7, -1.2]])
+
+
+async def new_trainer(**service_kwargs) -> FakeLoraTrainer:
+    return await FakeServiceClient(**service_kwargs).create_lora_trainer_async(MODEL, rank=8)
+
+
+async def fb(trainer, datums, loss_fn="importance_sampling", config=None):
+    return await trainer.forward_backward_async([to_sdk_datum(d) for d in datums], loss_fn, config)
+
+
+async def stepped_trainer(**service_kwargs) -> FakeLoraTrainer:
+    trainer = await new_trainer(**service_kwargs)
+    await fb(trainer, [datum()])
+    await trainer.optim_step_async(mr.AdamParams(learning_rate=1e-4))
+    return trainer
+
+
+# ===== Names and signatures: one to one with the SDK =====
+
+
+@pytest.mark.parametrize(("fake_cls", "sdk_cls", "methods"), [
+    (FakeLoraTrainer, mr.LoraTrainer, ["forward_backward_async", "forward_async", "optim_step_async",
+                                       "save_state_async", "save_weights_only_async",
+                                       "save_weights_and_get_sampler_async"]),
+    (FakeServiceClient, mr.ServiceClient, ["create_lora_trainer_async", "create_lora_trainer_from_state_async",
+                                           "create_sampler_async", "log", "event", "metric", "artifact", "summary",
+                                           "aclose", "close_async"]),
+    (FakeSampler, mr.Sampler, ["sample_async"]),
+])
+def test_every_fake_method_exists_on_the_sdk_and_accepts_only_sdk_parameters(fake_cls, sdk_cls, methods):
+    for name in methods:
+        sdk_method, fake_method = getattr(sdk_cls, name), getattr(fake_cls, name)
+        assert inspect.iscoroutinefunction(fake_method) == inspect.iscoroutinefunction(sdk_method), name
+        sdk_params, fake_params = inspect.signature(sdk_method).parameters, inspect.signature(fake_method).parameters
+        assert set(fake_params) <= set(sdk_params), (name, set(fake_params) - set(sdk_params))
+        for param_name, param in fake_params.items():
+            assert param.kind == sdk_params[param_name].kind, (name, param_name)
+
+
+def test_the_fake_has_no_method_the_sdk_lacks():
+    for fake_cls, sdk_cls in ((FakeLoraTrainer, mr.LoraTrainer), (FakeServiceClient, mr.ServiceClient),
+                              (FakeSampler, mr.Sampler)):
+        public = [name for name, member in vars(fake_cls).items() if callable(member) and not name.startswith("_")]
+        assert [name for name in public if not hasattr(sdk_cls, name)] == []
+
+
+def test_the_fake_never_imports_the_sdk():
+    source = inspect.getsource(fake)
+    assert "import mind_recursive" not in source and "from mind_recursive" not in source
+
+
+async def test_the_sampler_export_takes_no_name_and_no_ttl():
+    trainer = await stepped_trainer()
+    with pytest.raises(TypeError):
+        await trainer.save_weights_and_get_sampler_async(name="step-1")
+    with pytest.raises(TypeError):
+        await trainer.save_weights_and_get_sampler_async(ttl_seconds=60)
+
+
+# ===== Sampling =====
+
+
+async def test_sampling_is_reproducible_and_independent_of_the_order_across_prompts():
+    async def run(order):
+        sampler = await FakeServiceClient(seed=7).create_sampler_async(base_model=MODEL)
+        out = {}
+        for prompt in order:
+            response = await sampler.sample_async(mr.ModelInput.from_ints(prompt), 1, mr.SamplingParams(max_tokens=5))
+            out[tuple(prompt)] = response.sequences[0].tokens
+        return out
+
+    assert await run([[1, 2], [3, 4]]) == await run([[3, 4], [1, 2]])
+
+
+async def test_the_stop_token_is_part_of_the_sequence_with_a_finite_logprob():
+    service = FakeServiceClient(transition_bias={(prev, 9): 50.0 for prev in range(128)})
+    sampler = await service.create_sampler_async(base_model=MODEL)
+    params = mr.SamplingParams(max_tokens=8, stop_tokens=[9])
+    sequence = (await sampler.sample_async(mr.ModelInput.from_ints([1]), 1, params)).sequences[0]
+    assert sequence.tokens == [9] and sequence.stop_reason == "stop" and math.isfinite(sequence.logprobs[0])
+    assert (await sampler.sample_async(mr.ModelInput.from_ints([1]), 1, mr.SamplingParams(max_tokens=3))
+            ).sequences[0].stop_reason == "length"
+
+
+async def test_reported_logprobs_ignore_top_k_and_top_p():
+    """As on MinT: a truncated sampler still reports the untruncated distribution, so ratios are biased."""
+    service = FakeServiceClient(seed=3)
+    sampler = await service.create_sampler_async(base_model=MODEL)
+    greedy = mr.SamplingParams(max_tokens=1, top_k=1)
+    sequence = (await sampler.sample_async(mr.ModelInput.from_ints([1, 2]), 1, greedy, topk_sample_logprobs=2)
+                ).sequences[0]
+    assert sequence.topk_logprobs.token_ids[0] == sequence.tokens[0]  # top_k=1 picked the mode ...
+    assert sequence.logprobs[0] < -0.1  # ... yet its reported logprob is nowhere near log(1)
+
+
+async def test_a_topk_head_wider_than_the_vocabulary_is_padded_like_the_server_pads():
+    sampler = await FakeServiceClient(vocab_size=4).create_sampler_async(base_model=MODEL)
+    head = (await sampler.sample_async(mr.ModelInput.from_ints([1]), 1, mr.SamplingParams(max_tokens=1),
+                                       topk_sample_logprobs=6)).sequences[0].topk_logprobs
+    assert (head.k, head.length) == (6, 1)
+    assert list(zip(head.token_ids, head.logprobs, strict=True))[4:] == [fake.TOPK_PAD, fake.TOPK_PAD]
+
+
+async def test_sampling_refuses_what_the_fake_cannot_honour():
+    sampler = await FakeServiceClient().create_sampler_async(base_model=MODEL)
+    prompt = mr.ModelInput.from_ints([1])
+    with pytest.raises(ValueError, match="stop_tokens="):
+        await sampler.sample_async(prompt, 1, mr.SamplingParams(stop=["\n"]))
+    with pytest.raises(FakeBadRequestError, match="empty prompt"):
+        await sampler.sample_async(mr.ModelInput.from_ints([]), 1, mr.SamplingParams())
+    with pytest.raises(NotImplementedError):
+        await sampler.sample_async(prompt, 1, mr.SamplingParams(), include_prompt_logprobs=True)
+    with pytest.raises(FakeBadRequestError, match="non-finite"):
+        await sampler.sample_async(prompt, 1, SimpleNamespace(max_tokens=1, temperature=float("nan"), top_p=1.0))
+
+
+async def test_an_append_only_prompt_reports_its_shared_prefix_as_a_cache_hit():
+    sampler = await FakeServiceClient().create_sampler_async(base_model=MODEL)
+    params = mr.SamplingParams(max_tokens=1)
+    first = await sampler.sample_async(mr.ModelInput.from_ints([1, 2, 3]), 1, params)
+    second = await sampler.sample_async(mr.ModelInput.from_ints([1, 2, 3, 9, 9]), 1, params)
+    assert (first.prompt_cache_hit_tokens, second.prompt_cache_hit_tokens) == (0, 3)
+
+
+# ===== forward_backward: wire constraints =====
+
+
+async def test_unknown_loss_inputs_are_refused_including_one_the_sdk_dtype_table_lists():
+    trainer = await new_trainer()
+    with pytest.raises(FakeBadRequestError, match="unknown loss_fn_inputs field.*sequence_ratio_mask"):
+        await fb(trainer, [datum(sequence_ratio_mask=[1.0, 1.0, 1.0])])
+    with pytest.raises(FakeBadRequestError, match="unknown loss_fn_inputs"):
+        await fb(trainer, [datum(mask=[1.0, 1.0, 1.0])])
+
+
+@pytest.mark.parametrize(("loss_fn", "config", "message"), [
+    ("reinforce", None, "unknown loss_fn"),
+    ("cross_entropy", {"mask_low": 0.5}, "cross_entropy does not take mask_low"),
+    ("importance_sampling", {"clip_low_threshold": 0.8}, "importance_sampling does not take clip_low_threshold"),
+    ("ppo", {"mask_low": 0.5}, "ppo does not take mask_low"),
+    ("importance_sampling", {"mask_low": "0.5"}, "numeric config values only"),
+    ("importance_sampling", {"mask_low": float("inf")}, "non-finite float in loss_fn_config"),
+    ("importance_sampling", {"score_centering": 0.5}, "score_centering must be 0 or 1"),
+])
+async def test_loss_function_and_config_keys_are_checked(loss_fn, config, message):
+    trainer = await new_trainer()
+    with pytest.raises(FakeBadRequestError, match=message):
+        await fb(trainer, [datum()], loss_fn, config)
+    assert trainer._grad == {}  # refused before any side effect
+
+
+async def test_tensors_must_carry_the_dtype_of_their_key():
+    trainer = await new_trainer()
+    bad_targets = mr.Datum(model_input=mr.ModelInput.from_ints([3, 4]),
+                           loss_fn_inputs={"target_tokens": mr.TensorData(data=[4.0, 5.0], dtype="float32")})
+    with pytest.raises(FakeBadRequestError, match="target_tokens must be int64"):
+        await trainer.forward_backward_async([bad_targets], "cross_entropy")
+    bad_weights = mr.Datum(model_input=mr.ModelInput.from_ints([3, 4]), loss_fn_inputs={
+        "target_tokens": mr.TensorData(data=[4, 5], dtype="int64"),
+        "weights": mr.TensorData(data=[1, 1], dtype="int64")})
+    with pytest.raises(FakeBadRequestError, match="weights must be float32"):
+        await trainer.forward_backward_async([bad_weights], "cross_entropy")
+
+
+async def test_every_tensor_has_one_row_per_input_token_and_only_finite_values():
+    trainer = await new_trainer()
+    with pytest.raises(FakeBadRequestError, match="weights has 2 rows, model_input has 3 tokens"):
+        await fb(trainer, [datum(weights=[1.0, 1.0])])
+    with pytest.raises(FakeBadRequestError, match="non-finite float in logprobs"):
+        await fb(trainer, [datum(logprobs=[0.0, float("-inf"), -1.0])])
+    with pytest.raises(FakeBadRequestError, match="non-finite float in advantages"):
+        await fb(trainer, [datum(advantages=[0.0, float("nan"), 1.0])])
+
+
+async def test_required_inputs_per_loss_function():
+    trainer = await new_trainer()
+    with pytest.raises(FakeBadRequestError, match="target_tokens is required"):
+        await fb(trainer, [datum(target_tokens=None)], "cross_entropy")
+    with pytest.raises(FakeBadRequestError, match="ppo needs logprobs and advantages"):
+        await fb(trainer, [datum(advantages=None)], "ppo")
+    out = await fb(trainer, [datum(advantages=None, logprobs=None)], "cross_entropy")
+    assert out.metrics["num_tokens:sum"] == 2.0
+
+
+@pytest.mark.parametrize(("ids", "lps", "message"), [
+    ([[0, 1], [5, 5], [6, 9]], None, "duplicate token id"),
+    (None, [[-1.0, -2.0], [0.2, -1.2], [-0.7, -1.2]], "must be <= 0"),
+    (None, [[-1.0, -2.0], [-0.1, -0.1], [-0.7, -1.2]], "probability mass above 1"),
+    ([[0, 1], [5, 0], [6, 0]], [[-1.0, -2.0], [-0.7, -99999.0], [-0.7, -99999.0]], None),  # padded rows pass
+])
+async def test_topk_head_rows_are_validated(ids, lps, message):
+    trainer = await new_trainer()
+    if message is None:
+        await fb(trainer, [head_datum(ids, lps)], config={"score_centering": 1.0})
+        return
+    with pytest.raises(FakeBadRequestError, match=message):
+        await fb(trainer, [head_datum(ids, lps)])
+
+
+async def test_score_centering_needs_weights_and_a_head_and_one_active_token():
+    trainer = await new_trainer()
+    with pytest.raises(FakeBadRequestError, match="score_centering=1 requires sampler_topk_logprobs"):
+        await fb(trainer, [datum()], config={"score_centering": 1.0})
+    with pytest.raises(FakeBadRequestError, match="score_centering=1 requires weights"):
+        await fb(trainer, [PlainDatum([3, 4, 5], {k: v for k, v in head_datum().loss_fn_inputs.items()
+                                                  if k != "weights"})], config={"score_centering": 1.0})
+    inactive = head_datum()
+    inactive.loss_fn_inputs["weights"] = [0.0, 0.0, 0.0]
+    with pytest.raises(FakeBadRequestError, match="no token in the batch has a non-zero weight"):
+        await fb(trainer, [inactive], config={"score_centering": 1.0})
+
+
+async def test_the_log_ratio_is_clamped_and_masking_drops_tokens_outside_the_band():
+    trainer = await new_trainer()
+    far = datum(logprobs=[0.0, -1000.0, -1000.0])
+    out = await fb(trainer, [far])
+    assert out.metrics["ratio_moment1:sum"] == pytest.approx(2 * math.exp(fake.LOG_RATIO_CLAMP))
+    masked = await new_trainer()
+    await fb(masked, [far], config={"mask_low": 0.5, "mask_high": 2.0})
+    assert masked._grad == {}  # every token's ratio is outside the band: no gradient at all
+    truncated = await fb(await new_trainer(), [far], config={"truncate_at": 1.0})
+    assert truncated.metrics["loss:sum"] == pytest.approx(-2.0)
+
+
+async def test_no_server_side_mis_or_sc_metrics():
+    out = await fb(await new_trainer(), [head_datum()], config={"score_centering": 1.0, "mask_low": 0.5})
+    assert sorted(out.metrics) == ["loss:sum", "num_tokens:sum", "ratio_moment1:sum"]
+
+
+async def test_forward_only_accumulates_nothing():
+    trainer = await new_trainer()
+    out = await trainer.forward_async([to_sdk_datum(datum())], "cross_entropy")
+    assert len(out.loss_fn_outputs[0]["logprobs"].tolist()) == 3 and trainer._grad == {} and trainer.fb_calls == []
+    with pytest.raises(ValueError, match="at least one datum"):
+        await trainer.forward_backward_async([])
+
+
+# ===== Optimizer, saves, sessions =====
+
+
+async def test_optim_step_takes_the_six_adam_fields_and_nothing_else():
+    trainer = await new_trainer()
+    await fb(trainer, [datum()])
+    with pytest.raises(FakeBadRequestError, match="AdamParams does not take momentum"):
+        await trainer.optim_step_async(SimpleNamespace(learning_rate=1e-4, momentum=0.9))
+    with pytest.raises(FakeBadRequestError, match="non-finite float in optim_params"):
+        await trainer.optim_step_async(SimpleNamespace(learning_rate=float("nan")))
+    with pytest.raises(ValueError, match="not both"):
+        await trainer.optim_step_async(mr.AdamParams(), adam_params=mr.AdamParams())
+    assert trainer.optim_steps == 0
+    await trainer.optim_step_async(mr.AdamParams(learning_rate=1e-4, beta2=0.95))
+    assert trainer.optim_steps == 1 and set(trainer.optim_params[0]) == fake.ADAM_FIELDS
+
+
+async def test_a_step_moves_the_policy_towards_positive_advantage_and_zero_learning_rate_does_not():
+    trainer = await new_trainer()
+    before = (await trainer.forward_async([to_sdk_datum(datum())])).loss_fn_outputs[0]["logprobs"].tolist()
+    await fb(trainer, [datum()])
+    await trainer.optim_step_async(mr.AdamParams(learning_rate=0.0))
+    frozen = (await trainer.forward_async([to_sdk_datum(datum())])).loss_fn_outputs[0]["logprobs"].tolist()
+    assert frozen == before
+    await fb(trainer, [datum()])
+    await trainer.optim_step_async(mr.AdamParams(learning_rate=1e-4))
+    after = (await trainer.forward_async([to_sdk_datum(datum())])).loss_fn_outputs[0]["logprobs"].tolist()
+    assert after[1] > before[1] and after[2] > before[2]
+
+
+@pytest.mark.parametrize("rank", [4, 64, 128])
+async def test_only_three_lora_ranks_exist(rank):
+    with pytest.raises(FakeBadRequestError, match=f"rank {rank} is not supported"):
+        await FakeServiceClient().create_lora_trainer_async(MODEL, rank=rank)
+
+
+async def test_an_all_zero_adapter_cannot_be_exported_or_saved():
+    trainer = await new_trainer()
+    await fb(trainer, [datum(advantages=[0.0, 0.0, 0.0])])
+    await trainer.optim_step_async(mr.AdamParams(learning_rate=1e-4))
+    for save in (trainer.save_weights_and_get_sampler_async(), trainer.save_state_async("s"),
+                 trainer.save_weights_only_async("w")):
+        with pytest.raises(FakeRequestFailedError, match="all-zero adapter") as error:
+            await save
+        assert error.value.category == "server"
+
+
+async def test_save_names_are_url_safe_unique_and_never_ephemeral():
+    trainer = await stepped_trainer()
+    path = await trainer.save_state_async("run-1.step_2")
+    assert path == f"mint://fake/{trainer.model_id}/checkpoints/run-1.step_2"
+    with pytest.raises(FakeBadRequestError, match="URL-safe"):
+        await trainer.save_state_async("run 1/step")
+    with pytest.raises(FakeBadRequestError, match="already exists"):
+        await trainer.save_state_async("run-1.step_2")
+    assert await trainer.save_state_async("run-1.step_2", overwrite=True) == path
+    with pytest.raises(FakeBadRequestError, match="reserved for sampler exports"):
+        await trainer.save_weights_only_async("ephemeral-3")
+
+
+async def test_resume_and_saved_weight_sampling_need_the_base_model_and_a_real_path():
+    service = FakeServiceClient()
+    trainer = await service.create_lora_trainer_async(MODEL, rank=8)
+    await fb(trainer, [datum()])
+    await trainer.optim_step_async(mr.AdamParams(learning_rate=1e-4))
+    state, weights = await trainer.save_state_async("s"), await trainer.save_weights_only_async("w")
+    with pytest.raises(TypeError):
+        await service.create_lora_trainer_from_state_async(state)
+    with pytest.raises(FakeBadRequestError, match="non-empty base_model"):
+        await service.create_lora_trainer_from_state_async(state, base_model="")
+    with pytest.raises(FakeRequestFailedError, match="not a saved training state"):
+        await service.create_lora_trainer_from_state_async(weights, base_model=MODEL)  # weights are not a state
+    with pytest.raises(FakeBadRequestError, match="requires base_model"):
+        await service.create_sampler_async(weights)
+    with pytest.raises(FakeRequestFailedError, match="not a saved weights path"):
+        await service.create_sampler_async("mint://fake/x/adapters/none", base_model=MODEL)
+    with pytest.raises(ValueError, match="base_model or model_path"):
+        await service.create_sampler_async()
+    assert isinstance(await service.create_sampler_async(weights, deploy_base_model=MODEL), FakeSampler)
+
+
+async def test_what_a_sampler_on_saved_weights_draws_does_not_depend_on_the_name_of_the_save():
+    """A run names its saves after itself, and by default after the time it started: two runs that differ
+    in nothing else must sample the same answers."""
+    async def drawn(name: str) -> list[list[int]]:
+        service = FakeServiceClient(seed=7)
+        trainer = await service.create_lora_trainer_async(MODEL, rank=8)
+        await fb(trainer, [datum()])
+        await trainer.optim_step_async(mr.AdamParams(learning_rate=1e-4))
+        sampler = await service.create_sampler_async(await trainer.save_weights_only_async(name), base_model=MODEL)
+        reply = await sampler.sample_async(mr.ModelInput.from_ints([3, 4]), 6, mr.SamplingParams(max_tokens=8))
+        return [sequence.tokens for sequence in reply.sequences]
+
+    first = await drawn("arc-sync-20261215-221504-weights-step0002")
+    assert first == await drawn("arc-sync-20261215-221505-weights-step0002") == await drawn("other")
+    assert len({tuple(tokens) for tokens in first}) > 1  # six draws, not one answer six times
+
+
+async def test_a_published_sampler_is_a_frozen_snapshot():
+    trainer = await stepped_trainer()
+    snapshot = await trainer.save_weights_and_get_sampler_async()
+    prompt, params = mr.ModelInput.from_ints([3, 4]), mr.SamplingParams(max_tokens=1)
+    before = (await snapshot.sample_async(prompt, 1, params, topk_sample_logprobs=3)).sequences[0].topk_logprobs
+    for _ in range(3):
+        await fb(trainer, [datum()])
+        await trainer.optim_step_async(mr.AdamParams(learning_rate=1e-4))
+    snapshot._calls.clear()
+    after = (await snapshot.sample_async(prompt, 1, params, topk_sample_logprobs=3)).sequences[0].topk_logprobs
+    assert after.logprobs == before.logprobs
+
+
+async def test_each_published_sampler_starts_with_its_own_not_ready_budget():
+    trainer = await stepped_trainer(not_ready_failures=1)
+    prompt = mr.ModelInput.from_ints([1])
+    for _ in range(2):
+        sampler = await trainer.save_weights_and_get_sampler_async()
+        with pytest.raises(FakeRequestFailedError, match=fake.NOT_READY_MESSAGE):
+            await sampler.sample_async(prompt, 1, mr.SamplingParams(max_tokens=1))
+        assert (await sampler.sample_async(prompt, 1, mr.SamplingParams(max_tokens=1))).sequences
+
+
+def test_error_shapes_match_what_the_client_classifies():
+    failed = FakeRequestFailedError("boom", category="server")
+    assert (failed.error, failed.category, failed.request_id) == ("boom", "server", None)
+    refused = FakeBadRequestError("400: no")
+    assert (refused.status, refused.retryable) == (400, False)
+
+
+async def test_reports_are_recorded_with_the_sdk_shapes_and_close_is_idempotent():
+    service = FakeServiceClient()
+    service.log("hello", level="warn", step=2)
+    service.event("rollout.dropped", data={"group": "g"})
+    service.metric({"loss": 1.0}, step=3, stage="training")
+    service.artifact("mint://fake/m/checkpoints/s", type="checkpoint", name="s")
+    service.summary({"best": 1.0}, final_step=3)
+    assert [kind for kind, _ in service.reports] == ["log", "event", "metric", "artifact", "summary"]
+    assert service.reports[2][1]["step"] == 3 and service.reports[4][1] == {"best": 1.0, "final_step": 3}
+    with pytest.raises(TypeError):
+        service.metric({"loss": 1.0})  # step is required, as in the SDK
+    await service.aclose("success")
+    await service.close_async("errored")
+    assert service.closed == "success" and service.session_id is None
+
+
+# ===== One model, two names =====
+
+
+async def test_the_sampling_plane_does_not_know_a_name_with_a_deployment_suffix():
+    service = FakeServiceClient()
+    trainer = await service.create_lora_trainer_async("org/Model:512K", rank=8)
+    await fb(trainer, [datum()])
+    await trainer.optim_step_async(mr.AdamParams(learning_rate=1e-4))
+    weights = await trainer.save_weights_only_async("w")
+    for request in ({"base_model": "org/Model:512K"}, {"model_path": weights, "base_model": "org/Model:512K"},
+                    {"model_path": weights, "deploy_base_model": "org/Model:512K"}):
+        with pytest.raises(FakeRequestFailedError, match=r"molfleet: rejected: 422 .*unknown_base_model") as refused:
+            await service.create_sampler_async(**request)
+        assert refused.value.category == "server" and "org/Model:512K" in str(refused.value)
+    # The SDK's one call saves, then asks for a sampler under the trainer's own name: the save is not undone.
+    with pytest.raises(FakeRequestFailedError, match="unknown_base_model"):
+        await trainer.save_weights_and_get_sampler_async()
+    assert trainer.published == 1
+    sampler = await service.create_sampler_async(weights, base_model="org/Model", training_model_id=trainer.model_id)
+    assert isinstance(sampler, FakeSampler)
+    assert service.sampler_requests[-1] == {"model_path": weights, "base_model": "org/Model",
+                                            "training_model_id": trainer.model_id}
+    assert len(service.sampler_requests) == 4  # refused requests are recorded too
+
+
+async def test_a_training_catalog_refuses_every_other_name():
+    service = FakeServiceClient(training_models=["org/Model:256K", "org/Model:512K"])
+    for name in ("org/Model", "other/Model", "org/Model:1M"):
+        with pytest.raises(FakeNotFoundError, match="not in the training base model catalog") as refused:
+            await service.create_lora_trainer_async(name, rank=8)
+        assert (refused.value.status, refused.value.retryable) == (404, False)
+    trainer = await service.create_lora_trainer_async("org/Model:512K", rank=8)
+    await fb(trainer, [datum()])
+    await trainer.optim_step_async(mr.AdamParams(learning_rate=1e-4))
+    state = await trainer.save_state_async("s")
+    with pytest.raises(FakeNotFoundError):
+        await service.create_lora_trainer_from_state_async(state, base_model="org/Model")
+    assert (await service.create_lora_trainer_from_state_async(state, base_model="org/Model:512K")).base_model
+    assert (await FakeServiceClient().create_lora_trainer_async("any/name", rank=8)).base_model == "any/name"

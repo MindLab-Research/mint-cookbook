@@ -1,85 +1,89 @@
-# <img src="docs/mint-cookbook-icon.svg" alt="" width="28" height="28" valign="middle"> mint-cookbook
+# mint-cookbook
 
-`mint-cookbook` is a monorepo of independent, self-contained MinT reproductions.
-Each directory under `experiments/` is a runnable work unit: enter the directory, read local `AGENTS.md`, then `PROMPT.md` when present, then `README.md` and `train.py`, run `uv sync`, and validate the local benchmark path before changing anything. Dependencies are installed per experiment directory; the repo root is not a shared Python project.
+Building blocks and data contracts for training and RL on MinT, and the recipes built from them.
+`src/mint_cookbook/` is a toolkit over the `mind-recursive` SDK: pure data types, pure functions and
+single-call primitives. It holds no training loop. A loop is the flat code below, owned by its recipe.
 
-## What This Repo Optimizes For
-
-- Eval-first reproductions with stable benchmark entrypoints
-- Small, readable experiment directories instead of early shared frameworks
-- Single-file experiment runtimes with harness-level reuse, not cross-experiment imports
-- Clear separation between train data, eval data, benchmark protocol, and practical execution baseline
-
-## Workflow
-
-Default order inside one experiment:
-
-1. `cd experiments/<name>`
-2. read local `AGENTS.md`, then `PROMPT.md` when present, then `README.md` and `train.py`
-3. `uv sync`
-4. if the next step needs live MinT access, `cp ../../.env.example .env` and fill `MINT_*`
-5. `uv run train.py --dry-run --eval-data <smoke_eval_path>`
-6. `uv run train.py --eval-only --eval-data <full_eval_path>`
-7. only then run training or the experiment wrapper
-
-For expensive live benchmark reruns, prefer the experiment-local dry-run or single eval-only smoke path first. The full benchmark cost differs a lot across experiments, especially for `dapo-aime`, `fingpt`, and `lawbench`.
-
-Repo-level docs by scope:
-
-- `AGENTS.md`: stable repo rules and hard constraints
-- `PROMPT.md`: current repo-wide task package
-- `experiments/maintained.json`: machine-readable maintained experiment registry for developers, AI agents, and repo tooling
-- `experiments/README.md`: shared experiment contract
-- `tests/README.md`: repo-level verification entrypoint for local contract tests plus live MinT smoke scripts
-- `scaffolds/README.md`: scaffold and ownership rules
-- `AGENT_PROMPTS.md`: prompts for Codex / Claude Code style terminal agents so they can quickly follow the repo contract and get an experiment running
-- `skills/README.md`: shared skill layout plus local tool-routing guidance
-- `docs/repo-overview.md`: longer current-state repo map when you need more context
-
-## Shared Skills
-
-Repo-local reusable agent skills live under `skills/`. Treat that directory as the single source of truth.
-When adding or updating a repo-local skill, edit `skills/<name>/` directly.
-For local discovery in a developer checkout, point tool-specific skill directories back to that source of truth with symlinks such as `.codex/skills -> ../skills` and `.claude/skills -> ../skills`.
-Do not duplicate skill contents under `.codex/` or `.claude/`; `skills/` remains the only checked-in source of truth.
-
-## Maintained Experiments
-
-The registry below is the source for the maintained set. The table adds the
-human-facing entrypoint and result state without duplicating experiment details.
-
-| Experiment | Benchmark entrypoint | Results |
-| --- | --- | --- |
-| `chat-dpo` | `data/eval/hhh/full.jsonl` | checked |
-| `dapo-aime` | `data/eval/aime2024.jsonl` | checked |
-| `fingpt` | `fineval:data/fingpt-fineval/test.jsonl` | checked |
-| `lawbench` | `data/eval/full.jsonl` | checked |
-| `opsd-aime` | four-split AIME/HMMT25 eval bundle | checked |
-
-<!-- maintained-experiments:start -->
-- `chat-dpo`: pairwise chat DPO reproducing the tinker-cookbook recipe on hhh/helpsteer3/ultrafeedback with held-out preference eval
-- `dapo-aime`: direct GRPO on DAPO-Math-17k with an AIME 2024 benchmark plus AIME 2025/2026 eval manifests
-- `fingpt`: FinGPT reproduction scaffold with Fineval + sentiment eval and an SFT path
-- `lawbench`: LawBench benchmark-first scaffold with a maintained LoRA SFT line
-- `opsd-aime`: on-policy self-distillation (OPSD) on AIME 2024/2025/2026 plus an HMMT25 diagnostic split, with a numbered autoresearch line
-<!-- maintained-experiments:end -->
-
-## Quick Start
-
-```bash
-cd experiments/fingpt
-uv sync
-cp ../../.env.example .env  # needed before live eval/train
-uv run train.py --dry-run --task-type fineval --eval-data smoke:data/smoke_eval.jsonl
-uv run train.py --eval-only --task-type fineval --eval-data fineval:data/fingpt-fineval/test.jsonl
+```sh
+uv sync --extra dev                    # mind-recursive and the dev tools, from PyPI
+uv run ruff check . && uv run pytest   # offline: no credentials, no MinT endpoint
+uv run mint-obs --demo                 # read-only run viewer on 127.0.0.1 (your runs: --runs-dir <dir>)
 ```
 
-Each experiment `README.md` should be enough to run that experiment without reading the rest of the repo.
+## One synchronous RL step
 
-## Notes
+Sample a group, score it, update once, publish, evaluate. `tests/smoke/test_sync_rl.py` runs these lines offline:
 
-- Keep experiments self-contained.
-- Do not import helpers across experiments.
-- When logging, CLI, artifacts, or stdout contracts change, update code and docs in the same change set.
-- The shared repo-root `.env.example` is the only checked-in live env template; runtime code still reads only the local `.env` beside the entrypoint or harness you actually run.
-- New experiments still start from the scaffold flow in `scaffolds/`, and that scaffold now defaults to `import mint`, `MINT_*`, and `--mint-timeout` from the first draft rather than a tinker-first runtime skeleton.
+```python
+from mint_cookbook.eval import evaluate_tasks
+from mint_cookbook.render import SimpleTextRenderer
+from mint_cookbook.rl import algo
+from mint_cookbook.rl.rollout import run_group
+from mint_cookbook.rl.types import Outcome, Trajectory
+from mint_cookbook.runtime import (
+    create_sampler,
+    create_trainer,
+    forward_backward_async,
+    optim_step_async,
+    publish_sampler_weights,
+    sample_tokens_async,
+)
+
+SAMPLING = {"max_tokens": 4, "temperature": 1.0, "top_p": 1.0}  # raw sampling: ratio losses require it
+renderer = SimpleTextRenderer()
+
+
+class ToyRunner:
+    """Task code: render a prompt, sample, grade. ``reward`` maps the sampled tokens to a score."""
+
+    def __init__(self, reward):
+        self.reward = reward
+
+    async def run(self, task, sampler, policy_version, rollout_idx):
+        prompt = renderer.render_prompt([{"role": "user", "content": task.payload["question"]}])
+        sampled = await sample_tokens_async(sampler, prompt, SAMPLING)
+        return Trajectory.single_turn(
+            task.task_id, f"{task.task_id}/{rollout_idx}", prompt_ids=prompt, response_ids=sampled.tokens,
+            logprobs=sampled.logprobs, outcome=Outcome.verdict(self.reward(sampled.tokens)),
+            stop_reason=sampled.stop_reason, policy_version=policy_version, sampling_params=SAMPLING)
+
+
+async def train_one_step(service_client, runner, task, *, model="fake-model", group_size=8):
+    config = algo.OffPolicyConfig()  # importance sampling, no masking
+    trainer = await create_trainer(service_client, model, rank=8)
+    sampler, version, updates = await create_sampler(service_client, base_model=model), 0, 0
+    group = (await run_group(runner, task, sampler, version, group_size)).group  # sample and score
+    advantages = algo.compute_group_advantages(group) if group else None  # GRPO, one advantage per episode
+    if advantages and not advantages.zero_variance:  # equal rewards carry no signal: no update
+        datums = algo.build_minibatch_datums([(group, advantages)], config, token_reduction="batch_token_mean")
+        await forward_backward_async(trainer, datums, config.loss_fn, algo.build_loss_fn_config(config))
+        await optim_step_async(trainer, learning_rate=1e-4)
+        published = await publish_sampler_weights(trainer, version + 1, warmup_prompt_ids=[1], ready_delay_s=0)
+        sampler, version, updates = published.sampler, version + 1, updates + 1
+    evaluation = await evaluate_tasks([task], runner, sampler, policy_version=version)
+    return updates, evaluation
+
+import asyncio
+from mint_cookbook.rl.types import RolloutTask
+from mint_cookbook.runtime import FakeServiceClient
+task = RolloutTask("toy", {"question": "Pick a token."})
+print(asyncio.run(train_one_step(FakeServiceClient(), ToyRunner(lambda tokens: float(tokens[0] % 2 == 0)), task)))
+```
+
+On real MinT, export `MIND_RECURSIVE_API_KEY` (and `MIND_RECURSIVE_BASE_URL` for a non-default origin) and pass `create_service_client()` instead of `FakeServiceClient()`. The direct-MinT `MINT_API_KEY` is never read. A model whose training name carries a deployment suffix (`org/Model:512K`) is sampled under `sampler_model_name(model)`, and a step that has just saved its weights publishes that save (`existing_weights_path`) instead of exporting them again: see "MinT constraints" in `docs/architecture.md`.
+
+## Layout
+
+| Path | Purpose |
+| --- | --- |
+| `src/mint_cookbook/` | the package (`runtime`, `render`, `rl`, `eval`, `obs`); the only thing in the wheel. `src/mint_cookbook/render/` is its light renderer protocol with `HFChatRenderer` and `SimpleTextRenderer`: no heavy core dependency. `src/mint_cookbook/obs/viewer/` is `mint-obs`, a local dashboard (standard library only) that reads the run directories `RunWriter` writes and never writes to them |
+| `render/` | `mint-render`, a standalone package maintained independently with its own `render/pyproject.toml` and lock file: model-family renderers (GLM5.2/5.3, DeepSeek-V4.1, Qwen3.5/3.8/4) and contract tests. Decoupled from `src/mint_cookbook/` and not shipped in the `mint-cookbook` wheel |
+| `recipes/` | graduated recipes, reproduced on real MinT; rules in `recipes/README.md` |
+| `experiments/` | incubator, free-form control flow; rules in `experiments/README.md` |
+| `tests/` | offline suite: `tests/unit/`, `tests/architecture/`, `tests/smoke/` |
+| `docs/architecture.md` | layering, MinT constraints, data and observation contracts, review rules |
+
+## Rules
+
+- Read `AGENTS.md` (`CLAUDE.md` links to it) before changing or publishing files.
+- Real client data, PII, and credentials never enter this repository.

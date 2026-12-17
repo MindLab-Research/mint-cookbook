@@ -1,0 +1,73 @@
+[build-system]
+requires = ["hatchling>=1.25"]
+build-backend = "hatchling.build"
+
+[project]
+name = "mint-cookbook"
+version = "0.1.0.dev0"
+description = "Building blocks and data contracts for training and RL on MinT."
+readme = "README.md"
+requires-python = ">=3.11"
+# Keep the core install light: the MinT SDK and nothing else.
+# Heavy or optional stacks belong in the extras below, never here.
+dependencies = [
+    "mind-recursive>=0.1.7",
+]
+
+[project.optional-dependencies]
+# Real chat templates (HFChatRenderer). The offline path never needs it.
+# `apply_chat_template` needs jinja2, which transformers does not install by itself.
+hf = ["transformers>=4.50", "jinja2>=3.1"]
+dev = [
+    "build>=1.2",
+    "hatchling>=1.25",
+    "pytest>=8.0",
+    "pytest-asyncio>=0.24",
+    "ruff>=0.8",
+]
+
+# The one command: the local read-only viewer of run directories (standard library only).
+[project.scripts]
+mint-obs = "mint_cookbook.obs.viewer.cli:main"
+
+# The wheel ships `src/mint_cookbook/` and nothing else. Sub-packages are
+# discovered from the directory: never list them by hand. The viewer's front end
+# (`obs/viewer/static/*.{html,css,js}`) ships with it, as every file under the package does.
+[tool.hatch.build.targets.wheel]
+packages = ["src/mint_cookbook"]
+
+# An sdist defaults to "everything git tracks", which would include `recipes/`,
+# `experiments/`, `tests/` and the standalone `render/` project (`mint-render`). Pin it to
+# the package so nothing else can ship. `/render` is anchored to the root on purpose: a bare `render`
+# would also drop `src/mint_cookbook/render/`, which is part of the package.
+[tool.hatch.build.targets.sdist]
+only-include = ["src/mint_cookbook", "README.md", "pyproject.toml"]
+exclude = ["recipes", "experiments", "tests", "legacy", "/render"]
+
+[tool.pytest.ini_options]
+# `tests/` holds only the offline suite (unit/, architecture/, smoke/). The tests of the
+# standalone `render/` project (it has its own `pyproject.toml` and dependencies) are never collected
+# from here. `render` must not be added to `norecursedirs`: that matches by directory name and would
+# also skip `tests/unit/render/`.
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+addopts = "--import-mode=importlib"
+asyncio_mode = "auto"
+asyncio_default_fixture_loop_scope = "function"
+norecursedirs = ["legacy", ".venv", "runs", "artifacts"]
+
+[tool.ruff]
+line-length = 120
+target-version = "py311"
+# Lint only the v2 toolkit layout. The standalone `render/` project at the root is kept as is and
+# never checked here. `render/src` and `render/tests` are spelled out because a bare `render` matches
+# any directory of that name, and that would also exclude `src/mint_cookbook/render/` and
+# `tests/unit/render/`.
+include = ["src/**/*.py", "recipes/**/*.py", "experiments/**/*.py", "tests/**/*.py"]
+extend-exclude = ["legacy", "render/src", "render/tests"]
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "B", "UP"]
+
+[tool.ruff.lint.isort]
+known-first-party = ["mint_cookbook"]
