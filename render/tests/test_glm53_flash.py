@@ -13,7 +13,7 @@ import pytest
 
 pytest.importorskip(
     "mint_render",
-    reason="install mindlab-toolkit[test] to run GLM renderer tests",
+    reason="install mint-render[test] to run GLM renderer tests",
 )
 pytest.importorskip("PIL")
 

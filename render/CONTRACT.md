@@ -19,8 +19,10 @@ GLM JSONL 校验是本目录的消费者，不是第二份渲染规范。
 | `MindLab/qwen35` | `Qwen35ReasoningRenderer` | Qwen3.5 格式；也覆盖 Qwen3.6 |
 | `MindLab/qwen38` | `Qwen38ReasoningRenderer` | Qwen3.8；thinking 开，effort 默认 xhigh |
 | `MindLab/qwen38_disable_thinking` | `Qwen38DisableThinkingRenderer` | Qwen3.8 thinking 关，不写 effort 句 |
+| `MindLab/qwen4` | `Qwen4Renderer` | Qwen4 分段编码；thinking 开，effort 默认 high |
+| `MindLab/qwen4_disable_thinking` | `Qwen4DisableThinkingRenderer` | Qwen4 `reasoning_effort=off`，仍写 off 句，预填紧凑空思考块 |
 
-`import mint_render` 时完成注册。Qwen 工厂固定 `strip_thinking_from_history=False`，历史轮的 think 块留在序列里，与 GLM 一致。这不是 CLI 开关。`MindLab/glm52_high_reasoning` 仍注册，只是旧别名，不要再为 effort 加名字。
+`import mint_render` 时完成注册。Qwen3.5 / 3.8 工厂固定 `strip_thinking_from_history=False`，历史轮的 think 块留在序列里，与 GLM 一致。这不是 CLI 开关。Qwen4 不用这个开关，默认 `preserve_thinking=True`。`MindLab/glm52_high_reasoning` 仍注册，只是旧别名，不要再为 effort 加名字。
 
 `reasoning_effort` **只改一行 system 文案**。官方 GLM-5.3 / 5.3-Flash：值在 `{low, high}` 时用该档，否则 `max`。thinking 开启时写 `<|system|>Reasoning Effort: {Max|High|Low}`。线格式、think 块、工具 XML、mask 不变。不要为 low/high 再注册 Cookbook 名；`get_renderer` 传不进构造参数。一条记录用下面任一写法，校验渲染收成同一个档位；写了多处则必须相同：
 
@@ -270,11 +272,30 @@ True：`_mask_think_open` 只把 output 开头的 `<think>\n` 挪进 header。Fa
 
 `low` 的说明句是：`Reasoning effort is set to low. Keep your thinking brief and focused, moving directly to the conclusion without unnecessary elaboration.`
 
+## Qwen4
+
+`Qwen4Renderer` 不继承 3.5 / 3.8。官方训练 id 来自分段编码：协议片段 `allow_special=True`，正文 `allow_special=False`，BPE 不跨段。整串 `tokenizer.encode` 对不上这些 id。正文段必须走 `tokenize_segment(text, allow_special=False)`；没有这个接口就报错，不要退回 Hugging Face `encode`。协议片段可以在没有该接口时用 `encode`。
+
+- `MindLab/qwen4`：默认 `reasoning_effort="high"`，`enable_thinking=None`。
+- `MindLab/qwen4_disable_thinking`：`reasoning_effort="off"`。仍然写入 `Reasoning effort is set to off.`，生成前缀是紧凑的 `<think></think>`，中间没有换行。这不是 3.8 的「不写 effort 句」。
+- 档位只有 `xhigh` / `high` / `low` / `off`。四档都插入一条独立的首条 system：`Reasoning effort is set to {level}.`。原来已有 system 时变成两条，不并进第一条，也不用 3.8 的长说明。`enable_thinking` 与 effort 冲突时报错，不静默改档。`reasoning_effort_scope` 只覆盖这一次渲染，并与构造时的 `enable_thinking` 重新校验。`developer` 渲染成 `system`。
+- 每个历史 assistant 恰好一对协议 think 控制 token：`<think>` + `strip()` 后的推理 + `</think>`。两侧不加 3.5 的换行。空推理就是 `<think></think>`。生成前缀是 `<|im_start|>assistant\n<think>`；`off` 时紧接着 `</think>`。`preserve_thinking=False` 时，最后一条 user 之前的 assistant 仍留这对空控制 token，只清空推理。默认 `True`，因此满足 extension。抄进答案的 `<think>` 是正文 data，不会变成控制 id `248068`。
+- 共用契约里的 `reasoning_content`、ThinkingPart、serving 残片仍然适用。残片先拆开，再按上面的紧凑块渲染。两种推理来源同时出现，或 ThinkingPart 的 `thinking` 不是字符串，在 `build_supervised_example` 上报错。
+- 工具是独立的 `<|im_start|>tool` 轮，不包 `<tool_response>`，不折进 user。连续 tool 轮只有每条都能用 `tool_call_id` 对上前面 assistant 的 `tool_calls[].id` 时才按调用顺序重排；缺 id 或对不上就保持原序。`<tool_call>` 与 `</tool_call>` 是控制 token，中间的 `<function=...><parameter=...>` 必须是一整段 data。字符串参数原样；其余 `json.dumps`。`True` / `None` 写成 `true` / `null`。工具说明句里保留字面量 `<tools></tools>`，下一行才是真正的 `<tools>` 起始标签。
+- `supervise_reasoning=True` 沿用官方 trainable：推理正文、think 结束、可见正文、工具调用、assistant 的 `<|im_end|>` 可监督。think 开始、角色头、vision/audio 占位、assistant 的 `<|im_end|>` 后面那个换行不可监督。`off` 且推理为空时，think 结束也不可监督。`False` 不改 id，只把推理正文和 think 结束的权重置 0。一条消息的权重是「该段官方 trainable」与 `TrainOnWhat` 选出的消息取交；`ALL_TOKENS` 也不把官方不可监督的协议 token 变成 1。生成 prompt 不随 `supervise_reasoning` 变化，并且是同一前缀监督序列的前缀。`prefill` 按 data 段编码。
+- 解析按控制 token id 切 `<think>`、`</think>`、`<tool_call>`、`</tool_call>`、`<|im_end|>`。每个必须是一个 id。不完整的 think / tool 块报错。正文里的 `<think>` 字面量不是边界。不要把 decode 出来的字符串再 encode。
+
+多模态：
+
+- 图片不把 N 个 `<|image_pad|>` 写进文本。顺序是前文 data 段、`<|vision_start|>`、`ImageChunk`、`<|vision_end|>`、后文 data 段。`expected_tokens = get_number_of_image_patches(h, w) // merge_size**2`。没有 image processor 就报错，不退回一枚 pad。system 可以带图。占位和 `ImageChunk` 权重都是 0。和官方展开 id 对拍时，把每个 `ImageChunk` 换成 N 个 image pad id；`to_ints()` 本身不含这些 pad。
+- 视频不抽成 JPEG，也不做成 `ImageChunk`。没有几何信息时写出 `<|vision_start|><|video_pad|><|vision_end|>` 三个控制 id，并按阅读顺序把引用记在 `renderer.mm_inputs`。给出 `video_grid_thw` 时在 token 空间展开：外侧 vision 分隔符保留，只替换中间那一枚 `video_pad`。每帧是 `<{t:.1f} seconds>`、内层 vision 分隔符、`frame_seqlen` 个 `video_pad`。时间戳和前后正文不在同一段。像素张量不进 datum。
+- 音频是 `<|audio_start|><|audio_pad|><|audio_end|>` 三个控制 id，不展开，权重 0。未知 part 类型报错。
+
 ---
 
 ## 对照
 
-以 `content="ANSWER"`（无结构）和 `reasoning_content="REASON"` + `content="ANSWER"` 为例。残片 `content="REASON</think>ANSWER"` 提升后与第二行相同。`content="</think>ANSWER"` 提升后与 `reasoning_content=""` + `content="ANSWER"` 相同。
+以 `content="ANSWER"`（无结构）和 `reasoning_content="REASON"` + `content="ANSWER"` 为例。残片 `content="REASON</think>ANSWER"` 提升后与第二行相同。`content="</think>ANSWER"` 提升后与 `reasoning_content=""` + `content="ANSWER"` 相同。下面的 Qwen 列是 3.5 / 3.8。Qwen4 的有结构序列是 `<think>REASON</think>ANSWER`，无结构也是紧凑的 `<think></think>`，True/False 的 id 相同。
 
 **无结构**
 
@@ -307,3 +328,4 @@ True：`_mask_think_open` 只把 output 开头的 `<think>\n` 挪进 header。Fa
 6. GLM 工具路径若有改动，与校验器对拍。
 7. Flash 无图序列必须与同输入的 `GLM52Renderer` 一致；有图用官方 `Glm5NextImageProcessor` 写出 `<|begin_of_image|>` + N 个 `<|image|>` + `<|end_of_image|>`，视频则断言有序的 `ImageChunk`，且 5.2 仍是 reminder。
 8. DeepSeek-V4.1-Flash 字符串占位符对齐 `encode_messages`。token 展开、类型和 patch 对齐 `prepare_vl_inputs`。无图时，除正文区间里的 added-token 字面量外，token 序列与官方整段 `encode` 一致。
+9. Qwen4 的 id 金样是钉住的官方 tokenizer（`Qwen/Qwen4-35B-A3B` @ `c93e56b88723044caa5fb44d752795e41f7a0cc8`）分段编码，覆盖多种消息。不要把整串 `encode` 的 id 当成金样。假分段 tokenizer 只锁边界、报错，以及官方 label 表达不了的权重。用户正文里的 `<think>` 不得是控制 id。图片未展开时把 `ImageChunk` 换成一枚 image pad 再对拍；展开后换成 `expected_tokens` 个 pad，对 processor 的 `input_ids`。视频未展开是三个控制 id，展开后外侧 vision 分隔符仍在。

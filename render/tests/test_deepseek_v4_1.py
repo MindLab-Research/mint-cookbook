@@ -16,7 +16,7 @@ import pytest
 
 pytest.importorskip(
     "mint_render",
-    reason="install mindlab-toolkit[test] to run DeepSeek renderer tests",
+    reason="install mint-render[test] to run DeepSeek renderer tests",
 )
 
 from mint_render.exceptions import RendererError

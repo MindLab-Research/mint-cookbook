@@ -1,6 +1,6 @@
 """README shared-contract cases: reasoning source + True/False mask.
 
-Covers the table in ``src/mint/renderers/README.md`` for both families.
+Covers the table in ``CONTRACT.md`` for both families.
 """
 
 from __future__ import annotations
@@ -12,7 +12,7 @@ import pytest
 
 pytest.importorskip(
     "mint_render",
-    reason="install mindlab-toolkit[test] to run renderer contract tests",
+    reason="install mint-render[test] to run renderer contract tests",
 )
 
 _RENDERER_TESTS = Path(__file__).resolve().parent

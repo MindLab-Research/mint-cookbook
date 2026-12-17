@@ -34,7 +34,7 @@ import pytest
 
 pytest.importorskip(
     "mint_render",
-    reason="install mindlab-toolkit[test] to run GLM-5.2 renderer tests",
+    reason="install mint-render[test] to run GLM-5.2 renderer tests",
 )
 
 from mint_render import Message, ToolCall, ToolSpec, TrainOnWhat

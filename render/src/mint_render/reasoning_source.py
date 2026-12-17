@@ -1,8 +1,8 @@
 """Where assistant reasoning leftovers come from.
 
-Kept outside ``mint.renderers`` so the GLM SFT validator can import it
-without executing ``mint.renderers.__init__`` (torch / tinker-cookbook).
-See ``mint/renderers/README.md``.
+Kept free of torch / tinker imports so lightweight validators can import it
+directly without executing ``mint_render.__init__``.
+See ``CONTRACT.md``.
 """
 
 from __future__ import annotations

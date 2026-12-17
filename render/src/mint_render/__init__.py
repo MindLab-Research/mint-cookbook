@@ -55,6 +55,12 @@ from mint_render.qwen38 import (
     Qwen38DisableThinkingRenderer,
     Qwen38ReasoningRenderer,
 )
+from mint_render.qwen4 import (
+    QWEN4_DISABLE_THINKING_RENDERER,
+    QWEN4_RENDERER,
+    Qwen4DisableThinkingRenderer,
+    Qwen4Renderer,
+)
 from mint_render.registry import (
     get_registered_renderer_names,
     get_renderer,
@@ -99,9 +105,13 @@ __all__ = [
     "QWEN35_RENDERER",
     "QWEN38_DISABLE_THINKING_RENDERER",
     "QWEN38_RENDERER",
+    "QWEN4_DISABLE_THINKING_RENDERER",
+    "QWEN4_RENDERER",
     "Qwen35ReasoningRenderer",
     "Qwen38DisableThinkingRenderer",
     "Qwen38ReasoningRenderer",
+    "Qwen4DisableThinkingRenderer",
+    "Qwen4Renderer",
     "REASONING_EFFORTS",
     "RenderContext",
     "RenderedMessage",
