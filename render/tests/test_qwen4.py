@@ -15,6 +15,7 @@ from mint_render import (
     TrainOnWhat,
     Qwen4Renderer,
     get_renderer,
+    render_preview,
 )
 from mint_render.exceptions import RendererError
 from mint_render.qwen4 import (
@@ -128,6 +129,34 @@ def _chunk_rows(model, weights):
         offset += chunk.length
     assert offset == len(flat)
     return rows
+
+
+@pytest.mark.parametrize("cot", [True, False])
+def test_preview_records_one_pass_with_actual_loss_weights(monkeypatch, cot):
+    renderer = Qwen4Renderer(_SegmentTokenizer(), supervise_reasoning=cot)
+    messages = [
+        {"role": "user", "content": "q"},
+        {"role": "assistant", "reasoning_content": "why", "content": "a"},
+    ]
+    policy = TrainOnWhat.ALL_ASSISTANT_MESSAGES
+    expected, weights = renderer.build_supervised_example(messages, train_on_what=policy)
+    encode = renderer._encode_conversation
+    calls = []
+
+    def count(*args, **kwargs):
+        calls.append(1)
+        return encode(*args, **kwargs)
+
+    monkeypatch.setattr(renderer, "_encode_conversation", count)
+    result = render_preview(messages, renderer, train_on_what=policy)
+    assert len(calls) == 1
+    assert result.aligned and not result.truncated
+    assert result.segments[0]["message_index"] is None
+    assert result.total_tokens == expected.length
+    assert [s["loss"] for s in result.segments for _ in range(s["tokens"])] == weights.tolist()
+    reasoning = next(s for s in result.segments if s["kind"] == "assistant_reasoning")
+    assert (reasoning["text"], reasoning["message_index"], reasoning["loss"]) == ("why", 1, float(cot))
+    assert all("_preview_index" not in message for message in messages)
 
 
 def test_high_inserts_a_separate_system_turn():
@@ -244,6 +273,21 @@ def test_prefill_is_a_data_segment():
     ids = _prompt(renderer, [{"role": "user", "content": "hi"}], prefill="<think>")
     assert ids.count(THINK_OPEN_ID) == 1
     assert ids[-1] == _LITERAL + THINK_OPEN_ID
+
+
+@pytest.mark.parametrize("system", ["", "Answer briefly."])
+def test_tool_prefix_preserves_official_effort_turn_and_supervision(system):
+    renderer = Qwen4Renderer(_SegmentTokenizer())
+    tools = [{"name": "weather", "parameters": {"type": "object"}}]
+    turns = [{"role": "user", "content": "weather?"}, {"role": "assistant", "content": "sunny"}]
+    prefix = renderer.create_conversation_prefix_with_tools(tools, system_prompt=system)
+    original = [{"role": "system", "content": system}] if system else []
+    expected, labels = renderer.build_supervised_example(original + turns, tools=tools)
+    actual, weights = renderer.build_supervised_example(prefix + turns)
+    assert actual.to_ints() == expected.to_ints()
+    assert weights.tolist() == labels.tolist()
+    with pytest.raises(RendererError, match="both"):
+        renderer.build_generation_prompt(prefix + turns, tools=tools)
 
 
 def test_tool_call_body_is_one_data_segment_and_json_literals():

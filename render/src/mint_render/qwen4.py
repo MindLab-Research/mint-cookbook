@@ -27,10 +27,12 @@ from mint_render.base import (
     Renderer,
     Role,
     ToolCall,
+    ToolSpec,
     TrainOnWhat,
     image_to_chunk,
 )
 from mint_render.exceptions import RendererError
+from mint_render.preview import _active_preview
 from mint_render.reasoning_source import split_serving_fragment
 from mint_render.registry import register_renderer
 
@@ -108,6 +110,14 @@ class _Segment:
     image_source: Any = None
     video_ref: Any = None
     video_replacement: str | None = None
+
+    @property
+    def preview_kind(self) -> str:
+        if self.tag == "asst/think-body":
+            return "assistant_reasoning"
+        if self.tag in ("asst/content", "tc/body"):
+            return "assistant_content"
+        return "special" if self.allow_special else "context"
 
 
 @dataclass
@@ -638,6 +648,17 @@ class Qwen4Renderer(Renderer):
         self._dt(segments, _TOOLS_EXAMPLE, "tools/ex")
         self._sp(segments, TOOL_CALL_CLOSE, "tools/ex")
 
+    def create_conversation_prefix_with_tools(
+        self, tools: list[ToolSpec], system_prompt: str = ""
+    ) -> list[Message]:
+        """Carry tool definitions to the effort turn without flattening them into user text."""
+        if not tools and not system_prompt:
+            return []
+        message: dict[str, Any] = {"role": "system", "content": system_prompt}
+        if tools:
+            message["tools"] = tools
+        return [message]  # type: ignore[list-item]
+
     def _normalize_tools(self, tools: list[Any] | None) -> list[dict]:
         if not tools:
             return []
@@ -714,6 +735,12 @@ class Qwen4Renderer(Renderer):
     ) -> tuple[list[dict[str, Any]], list[list[_Segment]], list[_Segment]]:
         effort = self._effort()
         rendered = self._normalize_messages(messages, preserve_thinking=self.preserve_thinking)
+        if rendered and rendered[0]["role"] == "system" and rendered[0].get("tools"):
+            if tools:
+                raise RendererError("Qwen4 received tools both in the prefix and as an argument")
+            tools = rendered[0].pop("tools")
+            if not rendered[0].get("content"):
+                rendered.pop(0)
         rendered.insert(0, {"role": "system", "content": f"Reasoning effort is set to {effort}."})
         tools_norm = self._normalize_tools(tools)
         per_message: list[list[_Segment]] = []
@@ -788,8 +815,12 @@ class Qwen4Renderer(Renderer):
                 role=role,
             )
             pieces: list[_Piece] = []
+            preview = _active_preview.get()
             for index, segments in enumerate(per_message):
                 for segment in segments:
+                    if preview is not None:
+                        text = preview.marker if segment.image_source is not None else segment.text
+                        preview.parts.append((segment.preview_kind, rendered[index].get("_preview_index"), text))
                     for chunk in self._emit_segment(segment):
                         pieces.append(
                             _Piece(

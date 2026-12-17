@@ -1,6 +1,6 @@
 # mint-render
 
-Chat renderers for MinT training. The package turns a message list into tokens and a loss mask. It does not depend on `tinker-cookbook`.
+Chat renderers for MinT training. The package turns a message list into tokens and a loss mask. The core is independent of `tinker-cookbook`; the `tinker` extra supplies the Inkling adapter.
 
 Registered names:
 
@@ -26,3 +26,42 @@ The behavior contract is [CONTRACT.md](CONTRACT.md). Qwen's parent renderer addi
 Files under `src/mint_render/base.py`, `qwen3.py`, `qwen3_5.py`, `exceptions.py`, `tokenizer.py`, `image.py`, and `supervised.py` are adapted from tinker-cookbook 0.4.1 (Apache-2.0). See [VENDOR_LICENSE](VENDOR_LICENSE).
 
 Video frame extraction for `MindLab/glm53_flash` is the `video` extra (`av`). Text rendering does not need it.
+
+## Model API
+
+Use a render name to load the tokenizer and chat template. The optional `tinker` extra provides the `tml_v0` renderer.
+
+```python
+from mint_render import get_model_renderer, load_model_tokenizer, resolve_model
+
+name = "Qwen/Qwen3.8-27B"
+tokenizer = load_model_tokenizer(name)
+renderer = get_model_renderer(name, tokenizer)
+messages = resolve_model(name).adapt_messages([
+    {"role": "user", "content": "Hello"},
+    {"role": "assistant", "content": "Hi"},
+])
+```
+
+`adapt_messages` translates reasoning fields into the selected renderer's format without modifying the input. Numeric context suffixes reuse a known binding. Unknown snapshots raise `RendererError`.
+
+Use `Qwen/Qwen4-35B-A3B` to select `MindLab/qwen4`. The bundled tokenizer reads the pinned `tiktoken.model` and JSON configuration locally. The renderer encodes protocol markers separately from literal message text.
+
+Run `python -m mint_render.assets --model <render-alias> --output <directory>` to prepare the selected tokenizer, or omit `--model` to prepare all bindings. HF assets are pinned by revision and SHA256 in the package's `tokenizers.lock.json`; set `MF_TOKENIZER_ROOT` to that directory. Only tokenizer files are downloaded, never model weights or Python code.
+
+## Supervised preview
+
+```python
+from mint_render import TrainOnWhat, render_preview
+
+preview = render_preview(messages, renderer, train_on_what=TrainOnWhat.ALL_ASSISTANT_MESSAGES)
+print(preview.segments, preview.total_tokens, preview.supervised_tokens)
+```
+
+The preview records message boundaries during supervised rendering and takes loss weights from the training datum. Each segment provides `kind`, `text`, `tokens`, `loss`, and `message_index`. Use `original_messages` to keep source indices when adding a tool prefix. Template-only turns have a null index. Pass `max_length` to preview truncation.
+
+The base renderer records headers and outputs. Renderers with custom encoding can record their own boundaries during that pass. If the structure cannot be aligned, `preview.aligned` is false and the datum still supplies token counts and loss weights.
+
+## Local checks
+
+Validate with `uv sync --locked --extra test --extra tinker`, `uv run --frozen --extra test --extra tinker pytest -q`, and `uv build --wheel` from `render/`.

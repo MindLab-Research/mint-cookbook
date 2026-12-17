@@ -329,3 +329,8 @@ True：`_mask_think_open` 只把 output 开头的 `<think>\n` 挪进 header。Fa
 7. Flash 无图序列必须与同输入的 `GLM52Renderer` 一致；有图用官方 `Glm5NextImageProcessor` 写出 `<|begin_of_image|>` + N 个 `<|image|>` + `<|end_of_image|>`，视频则断言有序的 `ImageChunk`，且 5.2 仍是 reminder。
 8. DeepSeek-V4.1-Flash 字符串占位符对齐 `encode_messages`。token 展开、类型和 patch 对齐 `prepare_vl_inputs`。无图时，除正文区间里的 added-token 字面量外，token 序列与官方整段 `encode` 一致。
 9. Qwen4 的 id 金样是钉住的官方 tokenizer（`Qwen/Qwen4-35B-A3B` @ `c93e56b88723044caa5fb44d752795e41f7a0cc8`）分段编码，覆盖多种消息。不要把整串 `encode` 的 id 当成金样。假分段 tokenizer 只锁边界、报错，以及官方 label 表达不了的权重。用户正文里的 `<think>` 不得是控制 id。图片未展开时把 `ImageChunk` 换成一枚 image pad 再对拍；展开后换成 `expected_tokens` 个 pad，对 processor 的 `input_ids`。视频未展开是三个控制 id，展开后外侧 vision 分隔符仍在。
+
+
+## Model binding
+
+`resolve_model` maps a render name or alias to a tokenizer and renderer. `RenderModel.adapt_messages` adapts reasoning fields for that template. `load_model_tokenizer` and `get_model_renderer` construct the corresponding objects. Callers supply supervision settings and enforce context limits.

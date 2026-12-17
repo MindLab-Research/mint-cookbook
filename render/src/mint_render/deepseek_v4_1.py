@@ -30,6 +30,7 @@ from urllib.request import urlopen
 
 import tinker
 from mint_render.exceptions import RendererError
+from mint_render.preview import _active_preview, _Preview
 from mint_render.registry import (
     Message,
     ParseTermination,
@@ -651,7 +652,10 @@ def _process_image_blocks(blocks: list[Any]) -> tuple[list[Any], list[dict[str, 
             processed.append(block)
             continue
         if _is_image_block(block):
-            processed.append({"type": "text", "text": _IMAGE})
+            placeholder = {"type": "text", "text": _IMAGE}
+            if "_preview_index" in block:
+                placeholder["_preview_index"] = block["_preview_index"]
+            processed.append(placeholder)
             images.append(_extract_image(block))
             continue
         if block.get("type") == "tool_result" and isinstance(block.get("content"), list):
@@ -890,12 +894,15 @@ def _image_token_types(n_llm_h: int, n_llm_w: int) -> Any:
     return torch.tensor(types, dtype=torch.int64)
 
 
-def _stamp_trainable(block: Any, message: Mapping[str, Any]) -> Any:
-    """Keep this source message's loss flag on the block after a user/tool merge."""
-    if "trainable" not in message or not isinstance(block, Mapping):
+def _stamp_block(block: Any, message: Mapping[str, Any]) -> Any:
+    """Keep supervision and source indices through tool merging and sorting."""
+    if not isinstance(block, Mapping) or ("trainable" not in message and "_preview_index" not in message):
         return block
     stamped = dict(block)
-    stamped["_trainable"] = bool(message["trainable"])
+    if "trainable" in message:
+        stamped["_trainable"] = bool(message["trainable"])
+    if "_preview_index" in message:
+        stamped["_preview_index"] = message["_preview_index"]
     return stamped
 
 
@@ -908,7 +915,7 @@ def _merge_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]
             content = message.get("content", "")
             if message.get("content_blocks") and not isinstance(message.get("content"), str):
                 content = message["content_blocks"]
-            tool_block = _stamp_trainable(
+            tool_block = _stamp_block(
                 {
                     "type": "tool_result",
                     "tool_use_id": message.get("tool_call_id", ""),
@@ -937,7 +944,7 @@ def _merge_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]
                     if isinstance(content, list)
                     else [{"type": "text", "text": content}]
                 )
-            content_blocks = [_stamp_trainable(block, message) for block in content_blocks]
+            content_blocks = [_stamp_block(block, message) for block in content_blocks]
             if (
                 merged
                 and merged[-1].get("role") == "user"
@@ -951,6 +958,30 @@ def _merge_tool_messages(messages: list[dict[str, Any]]) -> list[dict[str, Any]]
             continue
         merged.append(message)
     return merged
+
+
+def _record_preview(
+    preview: _Preview,
+    message: dict[str, Any],
+    header: list[tuple[str, bool]],
+    output: list[tuple[str, bool]],
+) -> None:
+    preview.marker = _IMAGE
+    preview.record_text(message, "header", "".join(text for text, _ in header))
+    blocks = message.get("content_blocks") if message["role"] == "user" else None
+    if not blocks:
+        preview.record_text(message, "output", "".join(text for text, _ in output))
+        return
+
+    # Merged turns keep the source of each block. Separators belong to the
+    # previous block, as in _output_segment_weights. The final block owns the suffix.
+    cursor = 0
+    for i, block in enumerate(blocks):
+        end = len(output) if i == len(blocks) - 1 else cursor + len(_block_segments(block)) + 1
+        text = "".join(piece for piece, _ in output[cursor:end])
+        source = block.get("_preview_index") if isinstance(block, Mapping) else None
+        preview.parts.append(("context", source, text))
+        cursor = end
 
 
 def _output_segment_weights(
@@ -1783,9 +1814,12 @@ class DeepSeekV41FlashRenderer(Renderer):
         self._chunk_records = []
         if self._bos_tokens:
             pieces.append((_BOS, False, 0.0))
+        preview = _active_preview.get()
         for index, message in enumerate(messages):
             header_weight, output_weight = (0.0, 0.0) if weights is None else weights[index]
             header, output, message_records = self._parts_for_message(index)
+            if preview is not None:
+                _record_preview(preview, message, header, output)
             records.extend(message_records)
             segment_weights = _output_segment_weights(message, output, output_weight)
             for text, atomic in header:

@@ -30,6 +30,7 @@ import torch
 from PIL import Image
 
 from mint_render.exceptions import RendererError
+from mint_render.preview import _active_preview
 from mint_render.tokenizer import Tokenizer
 
 logger = logging.getLogger(__name__)
@@ -1615,6 +1616,7 @@ class Renderer(ABC):
                 "for each one. See the Tinker documentation on sequence extension for details."
             )
 
+        preview = _active_preview.get()
         model_input_chunks_weights: list[tuple[tinker.types.ModelInputChunk, float]] = []
         if self._bos_tokens:
             model_input_chunks_weights.append(
@@ -1650,6 +1652,8 @@ class Renderer(ABC):
                 last_user_index=last_user_idx,
             )
             rendered_message = self.render_message(message, ctx)
+            if preview is not None:
+                preview.record_message(message, rendered_message, is_last_message)
             header_part = rendered_message.header
             output_parts = rendered_message.output
             stop_overlap_part = rendered_message.stop_overlap

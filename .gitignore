@@ -93,3 +93,5 @@ LOCAL.md
 *.ideas.md
 **/tests/wip/
 experiments/lawbench/third_party/lawbench_official/evaluation/.official_scorer.lock
+
+!render/src/mint_render/tokenizers.lock.json

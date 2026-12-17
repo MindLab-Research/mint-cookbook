@@ -61,6 +61,7 @@ from mint_render.qwen4 import (
     Qwen4DisableThinkingRenderer,
     Qwen4Renderer,
 )
+from mint_render.preview import RenderPreview, render_preview
 from mint_render.registry import (
     get_registered_renderer_names,
     get_renderer,
@@ -80,8 +81,22 @@ from mint_render.tokenizer import (
     register_tokenizer,
     unregister_tokenizer,
 )
+from mint_render.models import (
+    RenderModel,
+    get_model_renderer,
+    load_model_tokenizer,
+    resolve_model,
+    supported_models,
+)
 
 __all__ = [
+    "RenderModel",
+    "RenderPreview",
+    "render_preview",
+    "get_model_renderer",
+    "load_model_tokenizer",
+    "resolve_model",
+    "supported_models",
     "ContentPart",
     "DEEPSEEK_V4_1_FLASH_DISABLE_THINKING_RENDERER",
     "DEEPSEEK_V4_1_FLASH_RENDERER",

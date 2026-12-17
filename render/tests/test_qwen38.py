@@ -4,7 +4,7 @@ import json
 
 import pytest
 
-from mint_render import ToolCall
+from mint_render import ToolCall, TrainOnWhat, render_preview
 from mint_render.qwen35 import Qwen35ReasoningRenderer
 from mint_render.qwen38 import (
     QWEN38_DISABLE_THINKING_RENDERER,
@@ -26,6 +26,16 @@ class _CharTokenizer:
 
     def decode(self, tokens):
         return "".join(chr(int(token)) for token in tokens)
+
+
+def test_preview_clips_to_datum_including_last_target():
+    renderer = Qwen38ReasoningRenderer(_CharTokenizer(), reasoning_effort="medium")
+    messages = [{"role": "user", "content": "hello"}, {"role": "assistant", "content": "hi"}]
+    result = render_preview(messages, renderer, train_on_what=TrainOnWhat.ALL_ASSISTANT_MESSAGES, max_length=20)
+    assert result.truncated and result.aligned
+    assert result.total_tokens == sum(s["tokens"] for s in result.segments) == 20
+    assert result.supervised_tokens == 0
+    assert {s["message_index"] for s in result.segments} == {0}
 
 
 def _prompt(renderer, messages) -> str:

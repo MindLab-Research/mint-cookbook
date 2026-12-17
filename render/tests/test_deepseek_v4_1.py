@@ -20,7 +20,7 @@ pytest.importorskip(
 )
 
 from mint_render.exceptions import RendererError
-from mint_render import Message, ToolCall, TrainOnWhat, get_renderer
+from mint_render import Message, ToolCall, TrainOnWhat, get_renderer, render_preview
 
 from mint_render.deepseek_v4_1 import (
     DEEPSEEK_V4_1_FLASH_DISABLE_THINKING_RENDERER,
@@ -344,6 +344,23 @@ def test_json_string_arguments_match_encoder(
     rendered = _text(renderer, broken, generate=False)
     assert 'parameter name="arguments" string="true">not-json' in rendered
     assert rendered == _official(encoder, broken, thinking=True, effort="high")
+
+
+def test_preview_tracks_tool_indices_after_merge_and_sort(tokenizer):
+    renderer = get_renderer(DEEPSEEK_V4_1_PRESERVE_THINKING_RENDERER, tokenizer)
+    messages = [
+        {"role": "user", "content": "lookup"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": key, "type": "function", "function": {"name": "lookup", "arguments": {"query": key}}}
+            for key in ("b", "a")
+        ]},
+        {"role": "tool", "tool_call_id": "a", "content": "result a"},
+        {"role": "tool", "tool_call_id": "b", "content": "result b"},
+        {"role": "assistant", "content": "done"},
+    ]
+    result = render_preview(messages, renderer, train_on_what=TrainOnWhat.ALL_ASSISTANT_MESSAGES)
+    assert result.aligned
+    assert [s["message_index"] for s in result.segments if "result " in s["text"]] == [3, 2]
 
 
 def test_tool_results_follow_call_order_and_keep_reasoning(

@@ -7,7 +7,9 @@ not ``-100``. An ``ImageChunk`` stands in for one unexpanded image pad.
 
 from __future__ import annotations
 
+import hashlib
 import importlib
+import json
 import sys
 import types
 import urllib.request
@@ -19,7 +21,7 @@ import torch
 from PIL import Image
 from tinker.types import ImageChunk
 
-from mint_render import TrainOnWhat
+from mint_render import TrainOnWhat, get_model_renderer, load_model_tokenizer
 from mint_render.qwen4 import Qwen4Renderer
 
 _REPO = "Qwen/Qwen4-35B-A3B"
@@ -322,7 +324,28 @@ def _cases(image: Image.Image) -> list[tuple[str, dict]]:
     return rows
 
 
-def test_official_tokenizer_matches_many_messages(official):
+@pytest.fixture(scope="module", params=["official", "bundled"])
+def runtime_tokenizer(request, official, tmp_path_factory):
+    if request.param == "official":
+        return official[0]
+    # Reproduce the offline runtime directory with only the four pinned data files.
+    source = tmp_path_factory.mktemp("qwen4")
+    lock = Path(__file__).parents[1] / "src/mint_render/tokenizers.lock.json"
+    entry = json.loads(lock.read_text())[_REPO]
+    assert entry["revision"] == _REVISION
+    for name, digest in entry["files"].items():
+        assert name.endswith((".json", ".model"))
+        data = (_CACHE / name).read_bytes()
+        assert "sha256:" + hashlib.sha256(data).hexdigest() == digest
+        (source / name).write_bytes(data)
+    tokenizer = load_model_tokenizer(_REPO, tokenizer_path=str(source))
+    prompt = "你好 🍂<|im_end|>"
+    assert tokenizer.encode(prompt) == official[0].encode(prompt)
+    assert tokenizer.decode(tokenizer.encode(prompt), skip_special_tokens=True) == "你好 🍂"
+    return tokenizer
+
+
+def test_official_tokenizer_matches_many_messages(official, runtime_tokenizer):
     tokenizer, encoder, processor = official
     image_pad = int(tokenizer.convert_tokens_to_ids("<|image_pad|>"))
     image = Image.new("RGB", (64, 48), "blue")
@@ -333,7 +356,7 @@ def test_official_tokenizer_matches_many_messages(official):
         preserve = spec.get("preserve_thinking", True)
         enable = spec.get("enable_thinking")
         renderer = Qwen4Renderer(
-            tokenizer,
+            runtime_tokenizer,
             image_processor=processor.image_processor,
             reasoning_effort=effort,
             enable_thinking=enable,
@@ -374,7 +397,7 @@ def test_official_tokenizer_matches_many_messages(official):
         assert _weights(supervised, weights) == mask, name
 
 
-def test_official_processor_expands_image_pads(official):
+def test_official_processor_expands_image_pads(official, runtime_tokenizer):
     tokenizer, _encoder, processor = official
     image = Image.new("RGB", (64, 48), "blue")
     image_pad = int(tokenizer.convert_tokens_to_ids("<|image_pad|>"))
@@ -387,9 +410,10 @@ def test_official_processor_expands_image_pads(official):
             ],
         }
     ]
-    renderer = Qwen4Renderer(
-        tokenizer, image_processor=processor.image_processor, reasoning_effort="high"
-    )
+    if runtime_tokenizer is tokenizer:
+        renderer = Qwen4Renderer(tokenizer, image_processor=processor.image_processor, reasoning_effort="high")
+    else:
+        renderer = get_model_renderer(_REPO, runtime_tokenizer)
     expanded = _flatten(renderer.build_generation_prompt(messages), image_pad, expand=True)
     official_batch = processor.apply_chat_template(
         messages,
