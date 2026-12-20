@@ -20,6 +20,7 @@ from mint_cookbook.runtime.fake import (
     FakeNotFoundError,
     FakeRequestFailedError,
     FakeSampler,
+    FakeServerError,
     FakeServiceClient,
 )
 
@@ -63,16 +64,23 @@ async def stepped_trainer(**service_kwargs) -> FakeLoraTrainer:
     (FakeServiceClient, mr.ServiceClient, ["create_lora_trainer_async", "create_lora_trainer_from_state_async",
                                            "create_sampler_async", "log", "event", "metric", "artifact", "summary",
                                            "aclose", "close_async"]),
-    (FakeSampler, mr.Sampler, ["sample_async"]),
+    (FakeSampler, mr.Sampler, ["sample_async", "sample_stream_async"]),
 ])
 def test_every_fake_method_exists_on_the_sdk_and_accepts_only_sdk_parameters(fake_cls, sdk_cls, methods):
     for name in methods:
         sdk_method, fake_method = getattr(sdk_cls, name), getattr(fake_cls, name)
         assert inspect.iscoroutinefunction(fake_method) == inspect.iscoroutinefunction(sdk_method), name
+        assert inspect.isasyncgenfunction(fake_method) == inspect.isasyncgenfunction(sdk_method), name
         sdk_params, fake_params = inspect.signature(sdk_method).parameters, inspect.signature(fake_method).parameters
         assert set(fake_params) <= set(sdk_params), (name, set(fake_params) - set(sdk_params))
         for param_name, param in fake_params.items():
             assert param.kind == sdk_params[param_name].kind, (name, param_name)
+
+
+def test_fake_sampler_fleet_model_id_is_a_readonly_property_like_the_sdk():
+    assert isinstance(FakeSampler.fleet_model_id, property) and isinstance(mr.Sampler.fleet_model_id, property)
+    assert FakeSampler.fleet_model_id.fset is None and mr.Sampler.fleet_model_id.fset is None
+    assert list(fake.FakeSampleStreamEvent.__dataclass_fields__) == list(mr.SampleStreamEvent.__dataclass_fields__)
 
 
 def test_the_fake_has_no_method_the_sdk_lacks():
@@ -158,6 +166,47 @@ async def test_an_append_only_prompt_reports_its_shared_prefix_as_a_cache_hit():
     first = await sampler.sample_async(mr.ModelInput.from_ints([1, 2, 3]), 1, params)
     second = await sampler.sample_async(mr.ModelInput.from_ints([1, 2, 3, 9, 9]), 1, params)
     assert (first.prompt_cache_hit_tokens, second.prompt_cache_hit_tokens) == (0, 3)
+
+
+async def test_sample_stream_async_matches_sample_async_and_interleaves_multiple_sequences():
+    prompt = mr.ModelInput.from_ints([1, 2, 3])
+    params = mr.SamplingParams(max_tokens=5, temperature=1.0)
+    batch_sampler = await FakeServiceClient(seed=11).create_sampler_async(base_model=MODEL)
+    stream_sampler = await FakeServiceClient(seed=11).create_sampler_async(base_model=MODEL)
+    assert stream_sampler.fleet_model_id and stream_sampler.fleet_model_id.startswith("fake-fleet-")
+
+    expected = (await batch_sampler.sample_async(prompt, 3, params, topk_sample_logprobs=4)).sequences
+    events = [ev async for ev in stream_sampler.sample_stream_async(prompt, 3, params, topk_sample_logprobs=4)]
+    assert (stream_sampler.stream_calls, stream_sampler.stream_closes, stream_sampler.stream_cancelled) == (1, 1, 0)
+    # Chunked (size 2) and interleaved across indices 0, 1, 2:
+    delta_indices = [ev.index for ev in events if ev.type == "delta"]
+    assert delta_indices[:3] == [0, 1, 2]
+    assert all(ev.request_id for ev in events)
+    for idx, seq in enumerate(expected):
+        seq_deltas = [ev for ev in events if ev.index == idx and ev.type == "delta"]
+        seq_finishes = [ev for ev in events if ev.index == idx and ev.type == "finish"]
+        assert len(seq_finishes) == 1 and seq_finishes[0].stop_reason == seq.stop_reason
+        assert [t for ev in seq_deltas for t in ev.tokens] == seq.tokens
+        assert [lp for ev in seq_deltas for lp in ev.logprobs] == seq.logprobs
+        assert [t for ev in seq_deltas for t in ev.topk_logprobs.token_ids] == seq.topk_logprobs.token_ids
+        assert [lp for ev in seq_deltas for lp in ev.topk_logprobs.logprobs] == seq.topk_logprobs.logprobs
+
+
+async def test_fake_sampler_stream_requires_fleet_model_id_and_tracks_early_close():
+    service = FakeServiceClient(seed=3)
+    sampler = await service.create_sampler_async(base_model=MODEL)
+    sampler._fleet_model_id = None
+    assert sampler.fleet_model_id is None
+    with pytest.raises(RuntimeError, match="fleet_model_id"):
+        async for _ in sampler.sample_stream_async(mr.ModelInput.from_ints([1]), 1, mr.SamplingParams(max_tokens=2)):
+            pass
+
+    sampler2 = await service.create_sampler_async(base_model=MODEL)
+    gen = sampler2.sample_stream_async(mr.ModelInput.from_ints([1]), 1, mr.SamplingParams(max_tokens=6))
+    first = await anext(gen)
+    assert first.type == "delta"
+    await gen.aclose()
+    assert sampler2.stream_closes == 1 and sampler2.stream_cancelled == 1
 
 
 # ===== forward_backward: wire constraints =====
@@ -393,12 +442,24 @@ async def test_each_published_sampler_starts_with_its_own_not_ready_budget():
             await sampler.sample_async(prompt, 1, mr.SamplingParams(max_tokens=1))
         assert (await sampler.sample_async(prompt, 1, mr.SamplingParams(max_tokens=1))).sequences
 
+    # Streaming /generate emits Relay's rewritten 503 shape, not the /asample future marker.
+    stream_sampler = await trainer.save_weights_and_get_sampler_async()
+    with pytest.raises(FakeServerError, match=fake.STREAM_NOT_READY_MESSAGE) as stream_err:
+        async for _ in stream_sampler.sample_stream_async(prompt, 1, mr.SamplingParams(max_tokens=1)):
+            pass
+    assert (stream_err.value.status, stream_err.value.retryable, stream_err.value.path) == (503, True, "/generate")
+    assert fake.NOT_READY_MESSAGE not in str(stream_err.value)
+    events = [ev async for ev in stream_sampler.sample_stream_async(prompt, 1, mr.SamplingParams(max_tokens=1))]
+    assert any(ev.type == "finish" for ev in events)
+
 
 def test_error_shapes_match_what_the_client_classifies():
     failed = FakeRequestFailedError("boom", category="server")
     assert (failed.error, failed.category, failed.request_id) == ("boom", "server", None)
     refused = FakeBadRequestError("400: no")
     assert (refused.status, refused.retryable) == (400, False)
+    server = FakeServerError(fake.STREAM_NOT_READY_MESSAGE, status=503, path="/generate")
+    assert (server.status, server.retryable, server.path) == (503, True, "/generate")
 
 
 async def test_reports_are_recorded_with_the_sdk_shapes_and_close_is_idempotent():
@@ -417,37 +478,38 @@ async def test_reports_are_recorded_with_the_sdk_shapes_and_close_is_idempotent(
     assert service.closed == "success" and service.session_id is None
 
 
-# ===== One model, two names =====
+# ===== Unified Model Catalog =====
 
 
-async def test_the_sampling_plane_does_not_know_a_name_with_a_deployment_suffix():
-    service = FakeServiceClient()
+async def test_unified_model_catalog_accepts_suffixed_names_on_both_planes():
+    service = FakeServiceClient(training_models=["org/Model:512K"])
     trainer = await service.create_lora_trainer_async("org/Model:512K", rank=8)
     await fb(trainer, [datum()])
     await trainer.optim_step_async(mr.AdamParams(learning_rate=1e-4))
     weights = await trainer.save_weights_only_async("w")
+    # Base sampler, saved-weights sampler, deploy_base_model, and save_weights_and_get_sampler all accept :512K.
     for request in ({"base_model": "org/Model:512K"}, {"model_path": weights, "base_model": "org/Model:512K"},
                     {"model_path": weights, "deploy_base_model": "org/Model:512K"}):
-        with pytest.raises(FakeRequestFailedError, match=r"molfleet: rejected: 422 .*unknown_base_model") as refused:
-            await service.create_sampler_async(**request)
-        assert refused.value.category == "server" and "org/Model:512K" in str(refused.value)
-    # The SDK's one call saves, then asks for a sampler under the trainer's own name: the save is not undone.
-    with pytest.raises(FakeRequestFailedError, match="unknown_base_model"):
-        await trainer.save_weights_and_get_sampler_async()
-    assert trainer.published == 1
-    sampler = await service.create_sampler_async(weights, base_model="org/Model", training_model_id=trainer.model_id)
-    assert isinstance(sampler, FakeSampler)
-    assert service.sampler_requests[-1] == {"model_path": weights, "base_model": "org/Model",
-                                            "training_model_id": trainer.model_id}
-    assert len(service.sampler_requests) == 4  # refused requests are recorded too
+        sampler = await service.create_sampler_async(**request)
+        assert isinstance(sampler, FakeSampler) and sampler.fleet_model_id
+    published = await trainer.save_weights_and_get_sampler_async()
+    assert isinstance(published, FakeSampler) and published.fleet_model_id and trainer.published == 1
+    # Stripped or unlisted names are refused with 404 on the sampling plane too.
+    for bad in ("org/Model", "org/Model:256K"):
+        with pytest.raises(FakeNotFoundError, match="not in the model catalog") as refused:
+            await service.create_sampler_async(base_model=bad)
+        assert (refused.value.status, refused.value.retryable) == (404, False)
 
 
 async def test_a_training_catalog_refuses_every_other_name():
     service = FakeServiceClient(training_models=["org/Model:256K", "org/Model:512K"])
     for name in ("org/Model", "other/Model", "org/Model:1M"):
-        with pytest.raises(FakeNotFoundError, match="not in the training base model catalog") as refused:
+        with pytest.raises(FakeNotFoundError, match="not in the model catalog") as refused:
             await service.create_lora_trainer_async(name, rank=8)
         assert (refused.value.status, refused.value.retryable) == (404, False)
+        with pytest.raises(FakeNotFoundError, match="not in the model catalog") as refused_sampler:
+            await service.create_sampler_async(base_model=name)
+        assert (refused_sampler.value.status, refused_sampler.value.retryable) == (404, False)
     trainer = await service.create_lora_trainer_async("org/Model:512K", rank=8)
     await fb(trainer, [datum()])
     await trainer.optim_step_async(mr.AdamParams(learning_rate=1e-4))
@@ -456,3 +518,103 @@ async def test_a_training_catalog_refuses_every_other_name():
         await service.create_lora_trainer_from_state_async(state, base_model="org/Model")
     assert (await service.create_lora_trainer_from_state_async(state, base_model="org/Model:512K")).base_model
     assert (await FakeServiceClient().create_lora_trainer_async("any/name", rank=8)).base_model == "any/name"
+
+
+# ===== Managed deployments & /v1/completions fake =====
+
+
+def test_fake_artifacts_and_deployments_match_sdk_signatures():
+    from mind_recursive import platform as mr_platform
+
+    from mint_cookbook.runtime.fake import FakeArtifactsAPI, FakeDeploymentsAPI
+
+    for fake_cls, sdk_cls, methods in (
+        (FakeArtifactsAPI, mr_platform.Artifacts, ["list", "get", "delete"]),
+        (FakeDeploymentsAPI, mr_platform.Deployments, ["create", "list", "get", "stop", "start", "delete", "wait"]),
+    ):
+        for name in methods:
+            sdk_params = inspect.signature(getattr(sdk_cls, name)).parameters
+            fake_params = inspect.signature(getattr(fake_cls, name)).parameters
+            assert set(fake_params) <= set(sdk_params), (fake_cls.__name__, name, set(fake_params) - set(sdk_params))
+            for param_name, param in fake_params.items():
+                assert param.kind == sdk_params[param_name].kind, (fake_cls.__name__, name, param_name)
+
+
+async def test_fake_deployments_enforce_two_stage_delete_and_sampler_constraints():
+    from mint_cookbook.runtime.fake import FakeUserClient
+
+    service = FakeServiceClient(seed=5)
+    uc = FakeUserClient(service)
+    trainer = await service.create_lora_trainer_async(MODEL, rank=8)
+
+    # State checkpoint cannot be deployed as a sampler:
+    state_path = await trainer.save_state_async("ckpt-0")
+    state_art = next(a for a in uc.artifacts.list(kind="state") if a.uri == state_path)
+    with pytest.raises(FakeBadRequestError, match="not a deployable sampler"):
+        uc.deployments.create(artifact_id=state_art.artifact_id)
+
+    # Step 0 sampler export registers a deployable sampler artifact:
+    weights_path = await trainer.save_weights_only_async("v0")
+    sampler_art = next(a for a in uc.artifacts.list(kind="sampler") if a.uri == weights_path)
+    assert sampler_art.deployable and sampler_art.name == "v0"
+
+    # create -> pending (public_model_id is None), idempotent per artifact_id:
+    dep = uc.deployments.create(artifact_id=sampler_art.artifact_id, display_name="v0")
+    assert dep.state == "pending" and dep.public_model_id is None
+    assert uc.deployments.create(artifact_id=sampler_art.artifact_id).deployment_id == dep.deployment_id
+
+    # Deleting while pending or ready is refused (mirrors biz_molfleet/biz.go:1625):
+    with pytest.raises(FakeBadRequestError, match="请先停止部署"):
+        uc.deployments.delete(dep.deployment_id)
+    ready = uc.deployments.wait(dep.deployment_id, until="ready")
+    assert ready.state == "ready" and ready.public_model_id and ready.public_model_id != dep.deployment_id
+    with pytest.raises(FakeBadRequestError, match="请先停止部署"):
+        uc.deployments.delete(dep.deployment_id)
+    with pytest.raises(FakeBadRequestError, match="still referenced"):
+        uc.artifacts.delete(sampler_art.artifact_id)
+
+    # FakeDeploymentSampler works while ready, enforces TITO & rejects topk > 0:
+    sampler = uc.make_deployment_sampler(
+        deployment_id=dep.deployment_id, public_model_id=ready.public_model_id, artifact_id=sampler_art.artifact_id,
+    )
+    out = await sampler.sample_completions_async([1, 2, 3], {"max_tokens": 4, "stop_tokens": [2]}, stream=True)
+    assert out.tokens and len(out.tokens) == len(out.logprobs)
+    out2 = await sampler.sample_completions_async([1, 2, 3, 4], {"max_tokens": 2}, stream=False)
+    assert out2.prompt_cache_hit_tokens == 3
+    with pytest.raises(FakeBadRequestError, match="score_centering"):
+        await sampler.sample_completions_async([1, 2], {"max_tokens": 2}, topk_sample_logprobs=5)
+
+    # Two-stage stop -> wait(stopped) -> delete succeeds and revokes sampler:
+    stopped = uc.deployments.stop(dep.deployment_id)
+    assert stopped.state == "stopped"
+    with pytest.raises(FakeNotFoundError, match="Model not found"):
+        await sampler.sample_completions_async([1, 2], {"max_tokens": 2})
+    uc.deployments.wait(dep.deployment_id, until="stopped")
+    deleted = uc.deployments.delete(dep.deployment_id)
+    assert deleted.state == "deleting" and uc.deployments.list().total == 0
+    uc.artifacts.delete(sampler_art.artifact_id)
+    await sampler.aclose()
+    assert sampler.closed and sampler.close_calls == 1
+
+    # failed / unknown states can be deleted directly without calling stop (P1-2):
+    weights2 = await trainer.save_weights_only_async("v1")
+    art2 = next(a for a in uc.artifacts.list(kind="sampler") if a.uri == weights2)
+    for bad_state in ("failed", "unknown"):
+        uc.wait_ready_faults.append(bad_state)
+        d = uc.deployments.create(artifact_id=art2.artifact_id, display_name=bad_state)
+        assert uc.deployments.get(d.deployment_id).state == bad_state
+        assert uc.deployments.delete(d.deployment_id).state == "deleting"
+
+    # After uc.close(), all artifacts/deployments calls raise FakeConfigurationError (P1-3):
+    from mint_cookbook.runtime.fake import FakeConfigurationError
+
+    uc.close()
+    for call in (
+        lambda: uc.artifacts.list(),
+        lambda: uc.artifacts.get(art2.artifact_id),
+        lambda: uc.artifacts.delete(art2.artifact_id),
+        lambda: uc.deployments.list(),
+        lambda: uc.deployments.create(artifact_id=art2.artifact_id),
+    ):
+        with pytest.raises(FakeConfigurationError, match="closed"):
+            call()

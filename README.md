@@ -70,7 +70,7 @@ task = RolloutTask("toy", {"question": "Pick a token."})
 print(asyncio.run(train_one_step(FakeServiceClient(), ToyRunner(lambda tokens: float(tokens[0] % 2 == 0)), task)))
 ```
 
-On real MinT, export `MIND_RECURSIVE_API_KEY` (and `MIND_RECURSIVE_BASE_URL` for a non-default origin) and pass `create_service_client()` instead of `FakeServiceClient()`. The direct-MinT `MINT_API_KEY` is never read. A model whose training name carries a deployment suffix (`org/Model:512K`) is sampled under `sampler_model_name(model)`, and a step that has just saved its weights publishes that save (`existing_weights_path`) instead of exporting them again: see "MinT constraints" in `docs/architecture.md`.
+On real MinT, export `MIND_RECURSIVE_API_KEY` (and `MIND_RECURSIVE_BASE_URL` for a non-default origin) and pass `create_service_client()` instead of `FakeServiceClient()`. The direct-MinT `MINT_API_KEY` is never read. Trainers and samplers both take the canonical Model Catalog name (including deployment suffixes such as `org/Model:1M`), `sample_tokens_async` dispatches to `DeploymentSampler` (`POST /v1/completions` over managed deployments via `DeploymentLifecycleManager`) or `sample_stream_async` (`/generate`, 64-connection pool; `stream=False` falls back to `sample_async`), and a step that has just saved its weights publishes that save (`existing_weights_path`) instead of exporting again: see "MinT constraints" in `docs/architecture.md`.
 
 ## Layout
 

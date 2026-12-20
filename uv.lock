@@ -477,16 +477,16 @@ wheels = [
 
 [[package]]
 name = "mind-recursive"
-version = "0.2.1"
+version = "0.3.2"
 source = { registry = "https://pypi.org/simple" }
 dependencies = [
     { name = "httpx" },
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },
     { name = "numpy", version = "2.5.5", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version >= '3.12'" },
 ]
-sdist = { url = "https://files.pythonhosted.org/packages/5c/01/3174f4322785610ecfb01c76a43221c3d435c2d227e56fd6900eb4b2c74b/mind_recursive-0.2.1.tar.gz", hash = "sha256:94b99f107123fa3765d1980f74b6f399a4bf04a3a807ce27243d39a4cbe67438", size = 175496, upload-time = "2026-12-16T16:46:22.866Z" }
+sdist = { url = "https://files.pythonhosted.org/packages/7b/65/cddd2b0d840d69b2ec7e51687f3c9c7a2406a699c0c5f6abe6283270ef9f/mind_recursive-0.3.2.tar.gz", hash = "sha256:778682494e34be809af018b3d031cc0ecf7854a7b5134d56321a7c22508fe328", size = 178501, upload-time = "2026-12-18T16:17:31.528Z" }
 wheels = [
-    { url = "https://files.pythonhosted.org/packages/c2/e0/64aee351ae9e83d07756817ec96265ea31d0833be704f43cb0cdd467919f/mind_recursive-0.2.1-py3-none-any.whl", hash = "sha256:413c3c4157a5e60e86d06d86705fd754aa96909d5cf5d663fe31057e8e8ae312", size = 128805, upload-time = "2026-12-16T16:46:21.641Z" },
+    { url = "https://files.pythonhosted.org/packages/da/98/96ef3910cd0d5d68bd46626c7823776f43ded4da578a05d57f2730f62810/mind_recursive-0.3.2-py3-none-any.whl", hash = "sha256:5f2ade59db0a47c5a2d4932692f16a82274e606ef78a6881dec64c08f30cdc0b", size = 130126, upload-time = "2026-12-18T16:17:32.231Z" },
 ]
 
 [[package]]
@@ -515,7 +515,7 @@ requires-dist = [
     { name = "build", marker = "extra == 'dev'", specifier = ">=1.2" },
     { name = "hatchling", marker = "extra == 'dev'", specifier = ">=1.25" },
     { name = "jinja2", marker = "extra == 'hf'", specifier = ">=3.1" },
-    { name = "mind-recursive", specifier = ">=0.1.7" },
+    { name = "mind-recursive", specifier = ">=0.3.2" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.24" },
     { name = "ruff", marker = "extra == 'dev'", specifier = ">=0.8" },

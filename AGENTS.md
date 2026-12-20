@@ -142,10 +142,16 @@ package, `rl` imports those two, `obs` imports `rl`, `eval` imports all four.
 - `mind_recursive` is imported in exactly one file, `src/mint_cookbook/runtime/client.py`, and only
   inside functions. Everything else goes through that module's functions and plain data
   (`PlainDatum`, `SampledTokens`, `TrainStepOutput`, `PublishResult`).
-- Use the SDK's native names: `ServiceClient`, `create_lora_trainer_async`, `create_sampler_async`,
-  `forward_backward_async`, `forward_async`, `optim_step_async`, `save_state_async`,
-  `save_weights_only_async`, `save_weights_and_get_sampler_async`, `sample_async`, `aclose`. Do not add
-  a compatibility layer for another SDK.
+- Use the SDK's native names: `ServiceClient`, `UserClient`, `create_lora_trainer_async`,
+  `create_sampler_async`, `forward_backward_async`, `forward_async`, `optim_step_async`,
+  `save_state_async`, `save_weights_only_async`, `save_weights_and_get_sampler_async`,
+  `sample_stream_async`, `sample_async`, `aclose`. Do not add a compatibility layer for another SDK.
+- Managed deployments (`DeploymentLifecycleManager`, `publish_deployment_weights`, `DeploymentSampler`)
+  always offload blocking `UserClient` calls via `asyncio.to_thread`, persist each `deployment_id`
+  immediately after `create` (before `wait("ready")`), and tear down via two-stage
+  `stop -> wait(stopped) -> delete`. `POST /v1/completions` sends `logprobs=0`, `return_token_ids=True`,
+  and `no_stop_trim=True`, never sends `sampling_logprobs_mode`, and refuses `topk_sample_logprobs > 0`
+  (`score_centering` requires `/generate` or `/asample`).
 - `src/mint_cookbook/runtime/fake.py` mirrors those names one to one, never imports the SDK, and refuses
   what MinT refuses. A MinT constraint found on a real machine lands as a fake check with a unit test.
 - Credentials come from the process environment only: `MIND_RECURSIVE_API_KEY` and, optionally,
@@ -156,8 +162,10 @@ package, `rl` imports those two, `obs` imports `rl`, `eval` imports all four.
   pairs from everything it writes.
 - Constructing a `ServiceClient` opens a billable session: call `create_service_client` once per run
   and `close_service_client` at the end.
-- Every awaited SDK call goes through `call_async` with a hard deadline (`MintCallTimeoutError`). A
-  trainer call that timed out is never resent automatically.
+- Every non-streaming awaited SDK call goes through `call_async` with a hard deadline
+  (`MintCallTimeoutError`), while streaming `sample_stream_async` enforces its deadline with
+  `asyncio.timeout` + `contextlib.aclosing` so expiry cancels generation server-side. A trainer call
+  that timed out is never resent automatically.
 - `forward_backward_async` sends bounded sub-batches (at most 32768 tokens and 4 datums) strictly one
   after another. Never `asyncio.gather` trainer calls: MinT merges concurrent ones into one primitive.
 - `optim_step_async` always sends all six `AdamParams` fields. Never rely on the SDK defaults.

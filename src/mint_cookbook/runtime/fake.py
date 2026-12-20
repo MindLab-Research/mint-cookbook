@@ -1,7 +1,7 @@
 """Offline fake of the MinT service: deterministic, pure Python, no network.
 
 ``FakeServiceClient`` / ``FakeLoraTrainer`` / ``FakeSampler`` carry the method names and signatures of
-``mind_recursive.ServiceClient`` / ``LoraTrainer`` / ``Sampler`` (0.2.1), so ``runtime.client`` drives
+``mind_recursive.ServiceClient`` / ``LoraTrainer`` / ``Sampler`` (0.3.0), so ``runtime.client`` drives
 them with the same SDK objects (``ModelInput``, ``Datum``, ``SamplingParams``, ``AdamParams``) it sends
 to the real service. It is not a language model; it is a small tabular policy that behaves like MinT *at
 the wire*, so code that passes here does not trip over the constraints measured on the real service
@@ -18,10 +18,14 @@ the wire*, so code that passes here does not trip over the constraints measured 
 - replies carry ``loss:sum`` and per-token ``logprobs`` but no ``mis_*`` / ``sc_*`` metrics;
 - sampled logprobs include temperature but not top-k / top-p filtering; a stop token is returned as the
   last token, with a finite logprob; a top-k head wider than the vocabulary is padded ``(0, -99999.0)``;
+- ``FakeSampler`` exposes a read-only ``fleet_model_id`` property and ``sample_stream_async`` yielding
+  multi-chunk, interleaved ``FakeSampleStreamEvent`` frames matching ``mind_recursive.SampleStreamEvent``;
 - every ``forward_backward`` in flight at once is merged into one primitive with no token budget
   (``max_tokens_per_fb``): concurrent calls run out of memory, sequential ones do not;
-- the first sample from freshly published weights can fail with "input artifact cannot satisfy load
-  options" (``not_ready_failures``), or be accepted and never answered (``warmup_hangs``);
+- the first sample from freshly published weights can fail not-ready (``not_ready_failures``:
+  ``FakeRequestFailedError`` with ``"input artifact cannot satisfy load options"`` on ``sample_async``,
+  or ``FakeServerError`` HTTP 503 ``"upstream rejected streaming generation"`` on ``sample_stream_async``
+  matching Relay's ``/generate`` rewrite), or be accepted and never answered (``warmup_hangs``);
 - a LoRA rank other than 8, 16 or 32 is refused when the trainer is created;
 - saving weights after an optimizer step is refused while the adapter is still all zero (every step so
   far had a zero gradient: zero advantages or zero weights);
@@ -29,10 +33,9 @@ the wire*, so code that passes here does not trip over the constraints measured 
   ``save_weights_only_async`` refuses the reserved ``ephemeral`` prefix; a save name must be URL-safe and
   new unless ``overwrite`` is set;
 - ``create_sampler_async(model_path=...)`` and ``create_lora_trainer_from_state_async`` need ``base_model``;
-- the sampling plane does not know a base model by a name with a deployment suffix (``org/Model:512K``):
-  ``create_sampler_async`` fails with ``unknown_base_model``, and so does the sampler half of
-  ``save_weights_and_get_sampler_async`` on a trainer created with such a name, after its export;
-- a training catalog (``training_models``) refuses any other name when a trainer is created (HTTP 404);
+- the unified Model Catalog (``training_models``) governs both trainers and samplers: canonical names
+  including deployment suffixes (``org/Model:512K``) are accepted on both planes, and any name absent
+  from the catalog is refused with HTTP 404;
 - ``optim_step_async`` takes the six ``AdamParams`` fields and nothing else.
 
 The policy: ``logits(context, prev)[tok] = noise(prev, tok) + bias(prev, tok) + theta[context, prev][tok]``
@@ -45,19 +48,20 @@ from __future__ import annotations
 import asyncio
 import math
 import random
-import re
 import zlib
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass, field
-from typing import Any
+from dataclasses import dataclass, field, replace
+from typing import Any, Generic, TypeVar
+
+T_Item = TypeVar("T_Item")
 
 NOT_READY_MESSAGE = "input artifact cannot satisfy load options"
+STREAM_NOT_READY_MESSAGE = "upstream rejected streaming generation"
 LOG_RATIO_CLAMP = 20.0  # MinT clamps log p - log q to +-20 in every ratio loss
 LORA_RANKS = (8, 16, 32)  # the only ranks MinT's megatron trainer accepts
 HEAD_MASS_TOL = 1e-3  # a top-k head's probability mass may not exceed 1 + this
 TOPK_PAD = (0, -99999.0)  # the server's filler for an empty top-k cell
 EPHEMERAL_PREFIX = "ephemeral"  # reserved by the SDK for save_weights_and_get_sampler exports
-DEPLOYMENT_SUFFIX = re.compile(r":[A-Za-z0-9]+$")  # ``org/Model:512K``: a training name the sampling plane lacks
 ADAM_FIELDS = {"learning_rate", "beta1", "beta2", "eps", "weight_decay", "grad_clip_norm"}
 IS_KEYS = {"mask_low", "mask_high", "truncate_at", "score_centering"}
 CLIP_KEYS = {"clip_low_threshold", "clip_high_threshold"}
@@ -65,14 +69,16 @@ LOSS_CONFIG_KEYS = {"cross_entropy": set(), "importance_sampling": IS_KEYS, "ppo
 # MinT's ``LossFnInputs`` denies unknown fields: anything else (``sequence_ratio_mask``, ...) is a 400.
 LOSS_INPUT_KEYS = {"target_tokens", "weights", "logprobs", "advantages", "sampler_topk_token_ids",
                    "sampler_topk_logprobs"}
+_DEFAULT_FLEET_MODEL_ID = object()
 
 
 class FakeRequestFailedError(RuntimeError):
     """A request the service accepted and then failed (the shape of ``mind_recursive.RequestFailedError``)."""
 
-    def __init__(self, error: str, *, category: str | None = None):
+    def __init__(self, error: str, *, category: str | None = None, request_id: str | None = None,
+                 code: int | None = None):
         super().__init__(error)
-        self.error, self.category, self.request_id = error, category, None
+        self.error, self.category, self.request_id, self.code = error, category, request_id, code
 
 
 class FakeBadRequestError(ValueError):
@@ -89,6 +95,23 @@ class FakeNotFoundError(LookupError):
     retryable = False
 
 
+class FakeServerError(RuntimeError):
+    """An upstream 5xx error (the shape of ``mind_recursive.ServerError``, e.g. Relay ``/generate`` 503)."""
+
+    retryable = True
+
+    def __init__(self, message: str, *, status: int = 503, path: str | None = None,
+                 request_id: str | None = None):
+        super().__init__(message)
+        self.message, self.status, self.path, self.request_id = message, status, path, request_id
+
+
+class FakeConfigurationError(RuntimeError):
+    """Misconfiguration or closed client (the shape of ``mind_recursive.ConfigurationError``)."""
+
+    retryable = False
+
+
 @dataclass
 class FakeTopkLogprobs:
     """``mind_recursive.TopkLogprobs``: a row-major ``length x k`` block."""
@@ -97,6 +120,22 @@ class FakeTopkLogprobs:
     logprobs: list[float]
     k: int
     length: int
+
+
+@dataclass
+class FakeSampleStreamEvent:
+    """``mind_recursive.SampleStreamEvent``: one delta or finish frame on a token stream."""
+
+    type: str
+    index: int
+    offset: int
+    tokens: list[int] = field(default_factory=list)
+    logprobs: list[float] = field(default_factory=list)
+    stop_reason: str | None = None
+    request_id: str | None = None
+    topk_logprobs: FakeTopkLogprobs | None = None
+    topk_prompt_logprobs: FakeTopkLogprobs | None = None
+    target_prompt_logprobs: Any = None
 
 
 @dataclass
@@ -142,13 +181,6 @@ def _ints(model_input: Any) -> list[int]:
     return [int(t) for t in (model_input.to_ints() if hasattr(model_input, "to_ints") else model_input)]
 
 
-def _known_to_the_sampling_plane(base_model: str) -> None:
-    if DEPLOYMENT_SUFFIX.search(base_model):
-        raise FakeRequestFailedError(
-            f'molfleet: rejected: 422 {{"detail":{{"base_model":"{base_model}","error":"unknown_base_model"}}}}',
-            category="server")
-
-
 def _save_name(name: Any) -> str:
     if not isinstance(name, str) or not name or name in (".", "..") or not all(
             ch.isascii() and (ch.isalnum() or ch in "-_.") for ch in name):
@@ -190,30 +222,48 @@ class _Policy:
 
 
 class FakeSampler:
-    """``mind_recursive.Sampler``: ``sample_async`` over one frozen copy of the policy."""
+    """``mind_recursive.Sampler``: ``sample_async`` and ``sample_stream_async`` over one frozen policy."""
 
     def __init__(self, service: FakeServiceClient, policy: _Policy, label: str, not_ready_failures: int = 0,
-                 hangs: int = 0):
+                 hangs: int = 0, *, fleet_model_id: Any = _DEFAULT_FLEET_MODEL_ID, stream_chunk_size: int = 2):
         self._service, self._policy, self.label = service, policy, label
+        self._fleet_model_id: str | None = (
+            f"fake-fleet-{label}" if fleet_model_id is _DEFAULT_FLEET_MODEL_ID else fleet_model_id
+        )
         self._not_ready_left, self._hangs_left = not_ready_failures, hangs
-        self.sample_calls = 0  # requests received, answered or not
+        self.sample_calls = 0  # requests received (streaming or not), answered or not
+        self.stream_calls = 0
+        self.stream_chunk_size = max(1, int(stream_chunk_size))
+        self.stream_topk_pad_logprob: float | None = None  # optional e.g. -inf for streaming top-k pads
+        self.stream_faults: list[Any] = []  # optional per-call faults for streaming tests
+        self.stream_yield_delay_s: float = 0.0
+        self.stream_closes = 0
+        self.stream_cancelled = 0
         self._calls: dict[int, int] = {}
 
-    async def sample_async(self, prompt: Any, num_samples: int = 1, sampling_params: Any = None,
-                           include_prompt_logprobs: bool | None = None, topk_prompt_logprobs: int = 0,
-                           topk_sample_logprobs: int = 0, *, seq_id: int | None = None,
-                           prompt_logprobs: bool = False) -> FakeSampleResponse:
+    @property
+    def fleet_model_id(self) -> str | None:
+        """Read-only Fleet model id bound to this sampler for native generation."""
+        return self._fleet_model_id
+
+    async def _prepare_sequences(
+        self, prompt: Any, num_samples: int, sampling_params: Any, topk_sample_logprobs: int, *,
+        pad_logprob: float | None = None, stream: bool = False,
+    ) -> tuple[list[int], list[FakeSampledSequence]]:
         self.sample_calls += 1
         if self._hangs_left > 0:  # accepted, never answered: only the caller's deadline ends it
             self._hangs_left -= 1
             await asyncio.Event().wait()
         if self._not_ready_left > 0:
             self._not_ready_left -= 1
+            if stream:
+                raise FakeServerError(
+                    STREAM_NOT_READY_MESSAGE, status=503, path="/generate",
+                    request_id=f"fake-req-{self.label}-{self.sample_calls}",
+                )
             raise FakeRequestFailedError(NOT_READY_MESSAGE)
         if num_samples < 1:
             raise ValueError("num_samples must be at least 1")
-        if include_prompt_logprobs or prompt_logprobs or topk_prompt_logprobs:
-            raise NotImplementedError("the fake backend scores sampled tokens only, not the prompt")
         ids = _ints(prompt)
         if not ids:
             raise FakeBadRequestError("400: empty prompt")
@@ -234,16 +284,112 @@ class FakeSampler:
             seed = zlib.crc32(f"{self._service.seed}:{self.label}:{context}:{call}".encode())
             sequences.append(self._generate(ids[-1], context, random.Random(seed), max_tokens, temperature,
                                             top_p, int(top_k) if top_k is not None else -1, stop_ids,
-                                            int(topk_sample_logprobs or 0)))
+                                            int(topk_sample_logprobs or 0), pad_logprob=pad_logprob))
+        return ids, sequences
+
+    async def sample_async(self, prompt: Any, num_samples: int = 1, sampling_params: Any = None,
+                           include_prompt_logprobs: bool | None = None, topk_prompt_logprobs: int = 0,
+                           topk_sample_logprobs: int = 0, *, seq_id: int | None = None,
+                           prompt_logprobs: bool = False) -> FakeSampleResponse:
+        if include_prompt_logprobs or prompt_logprobs or topk_prompt_logprobs:
+            raise NotImplementedError("the fake backend scores sampled tokens only, not the prompt")
+        ids, sequences = await self._prepare_sequences(prompt, num_samples, sampling_params, topk_sample_logprobs)
         return FakeSampleResponse(sequences, prompt_cache_hit_tokens=self._service._cache_hit(ids))
 
+    async def sample_stream_async(self, prompt: Any, num_samples: int = 1, sampling_params: Any = None, *,
+                                  topk_prompt_logprobs: int = 0, topk_sample_logprobs: int = 0,
+                                  target_prompt_logprobs: Any = None):
+        """Async generator mirroring ``mind_recursive.Sampler.sample_stream_async``."""
+        if not self.fleet_model_id:
+            raise RuntimeError("streaming requires fleet_model_id; recreate the sampler")
+        if topk_prompt_logprobs or target_prompt_logprobs is not None:
+            raise NotImplementedError("the fake backend scores sampled tokens only, not the prompt")
+        self.stream_calls += 1
+        completed = False
+        try:
+            _, sequences = await self._prepare_sequences(
+                prompt, num_samples, sampling_params, topk_sample_logprobs,
+                pad_logprob=self.stream_topk_pad_logprob, stream=True,
+            )
+            fault = self.stream_faults.pop(0) if self.stream_faults else None
+            if isinstance(fault, tuple) and len(fault) == 2 and fault[0] == "before_delta":
+                raise fault[1]
+            request_id = f"fake-req-{self.label}-{self.sample_calls}"
+            chunk_size = max(1, int(self.stream_chunk_size))
+            topk = int(topk_sample_logprobs or 0)
+            cursors = [0] * len(sequences)
+            finished = [False] * len(sequences)
+            emitted_deltas = 0
+            while not all(finished):
+                for index, seq in enumerate(sequences):
+                    if finished[index]:
+                        continue
+                    start = cursors[index]
+                    end = min(start + chunk_size, len(seq.tokens))
+                    if start < end:
+                        chunk_tokens = seq.tokens[start:end]
+                        chunk_lps = seq.logprobs[start:end]
+                        head = None
+                        if topk > 0 and seq.topk_logprobs is not None:
+                            lo, hi = start * topk, end * topk
+                            head = FakeTopkLogprobs(
+                                list(seq.topk_logprobs.token_ids[lo:hi]),
+                                list(seq.topk_logprobs.logprobs[lo:hi]),
+                                k=topk + 1 if fault == "wrong_topk_k" and emitted_deltas == 0 else topk,
+                                length=end - start,
+                            )
+                        if fault == "missing_topk" and emitted_deltas == 0:
+                            head = None
+                        offset = start + 1 if fault == "bad_offset" and (
+                            emitted_deltas == 1 or end == len(seq.tokens)
+                        ) else start
+                        if self.stream_yield_delay_s > 0:
+                            await asyncio.sleep(self.stream_yield_delay_s)
+                        yield FakeSampleStreamEvent(
+                            type="delta", index=index, offset=offset, tokens=chunk_tokens, logprobs=chunk_lps,
+                            request_id=request_id, topk_logprobs=head,
+                        )
+                        emitted_deltas += 1
+                        cursors[index] = end
+                        if fault == "truncate":
+                            return
+                        if isinstance(fault, BaseException):
+                            raise fault
+                    if cursors[index] >= len(seq.tokens):
+                        finished[index] = True
+                        if fault == "missing_finish":
+                            continue
+                        yield FakeSampleStreamEvent(
+                            type="finish", index=index, offset=len(seq.tokens), stop_reason=seq.stop_reason,
+                            request_id=request_id,
+                        )
+                        if fault == "duplicate_finish" and index == 0:
+                            yield FakeSampleStreamEvent(
+                                type="finish", index=index, offset=len(seq.tokens), stop_reason=seq.stop_reason,
+                                request_id=request_id,
+                            )
+                        if fault == "delta_after_finish" and index == 0:
+                            yield FakeSampleStreamEvent(
+                                type="delta", index=index, offset=len(seq.tokens), tokens=[0], logprobs=[-0.5],
+                                request_id=request_id,
+                            )
+            completed = True
+        except (GeneratorExit, asyncio.CancelledError):
+            if not completed:
+                self.stream_cancelled += 1
+            raise
+        finally:
+            self.stream_closes += 1
+
     def _generate(self, prev: int, context: int, rng: random.Random, max_tokens: int, temperature: float,
-                  top_p: float, top_k: int, stop_ids: set[int], topk: int) -> FakeSampledSequence:
+                  top_p: float, top_k: int, stop_ids: set[int], topk: int, *,
+                  pad_logprob: float | None = None) -> FakeSampledSequence:
         tokens: list[int] = []
         logprobs: list[float] = []
         head_ids: list[int] = []
         head_lps: list[float] = []
         stop_reason = "length"
+        pad_cell = TOPK_PAD if pad_logprob is None else (TOPK_PAD[0], pad_logprob)
         for _ in range(max_tokens):
             scaled = [v / max(temperature, 1e-6) for v in self._policy.logits(context, prev)]
             reported = _log_softmax(scaled)  # temperature applied; top-k / top-p are NOT reflected (as on MinT)
@@ -262,7 +408,7 @@ class FakeSampler:
             logprobs.append(reported[token])
             if topk:
                 row = [(t, reported[t]) for t in order[:topk]]
-                row += [TOPK_PAD] * (topk - len(row))  # fewer candidates than k: the server pads
+                row += [pad_cell] * (topk - len(row))  # fewer candidates than k: the server pads
                 head_ids += [t for t, _ in row]
                 head_lps += [v for _, v in row]
             prev = token
@@ -487,6 +633,10 @@ class FakeLoraTrainer:
             raise FakeBadRequestError(f"400: {kind} {name!r} already exists (pass overwrite=True to replace it)")
         self._refuse_all_zero_adapter()
         self._service.saved[path] = self._policy.snapshot()
+        self._service._register_artifact(
+            kind="sampler" if kind == "adapters" else "state",
+            uri=path, name=name, base_model=self.base_model, training_model_id=self.model_id,
+        )
         return path
 
     async def save_state_async(self, name: str, ttl_seconds: Any = None, overwrite: bool = False,
@@ -508,7 +658,7 @@ class FakeLoraTrainer:
             raise NotImplementedError("the fake backend publishes snapshot samplers only")
         self._refuse_all_zero_adapter()
         self.published += 1
-        _known_to_the_sampling_plane(self.base_model)  # the SDK deploys under the trainer's own name
+        self._service._check_catalog(self.base_model)
         return FakeSampler(self._service, self._policy.snapshot(), f"snapshot-{self.published}",
                            not_ready_failures=self._service.not_ready_failures, hangs=self._service.warmup_hangs)
 
@@ -523,7 +673,8 @@ class FakeServiceClient:
       task-shaped text instead of noise.
     - ``not_ready_failures``: the first N samples from *each* freshly published sampler fail not-ready.
     - ``warmup_hangs``: the first N samples from *each* freshly published sampler are never answered.
-    - ``training_models``: the training catalog. When given, a trainer on any other base model is refused.
+    - ``training_models``: the Model Catalog. When given, both trainers and samplers refuse any other
+      base model with HTTP 404.
 
     ``sampler_requests`` records what every ``create_sampler_async`` call asked for.
 
@@ -545,8 +696,27 @@ class FakeServiceClient:
         self._trainers = 0
         self._seen_prompts: list[list[int]] = []
         self.saved: dict[str, _Policy] = {}  # mint:// path -> the weights saved there
+        self.artifacts: list[FakeArtifact] = []  # newest appended last; FakeArtifactsAPI lists newest first
+        self._artifact_seq = 0
         self.reports: list[tuple[str, dict[str, Any]]] = []
         self.closed: str | None = None  # the status the session was closed with ("" when none was given)
+
+    def _register_artifact(self, *, kind: str, uri: str, name: str, base_model: str,
+                           training_model_id: str) -> FakeArtifact:
+        self._artifact_seq += 1
+        art = FakeArtifact(
+            artifact_id=f"fake-art-{self._artifact_seq:04d}",
+            kind=kind,
+            source="custom",
+            uri=uri,
+            name=name,
+            base_model=base_model,
+            service_session_id=self.session_id,
+            training_model_id=training_model_id,
+            expired=False,
+        )
+        self.artifacts.append(art)
+        return art
 
     def _cache_hit(self, prompt: list[int]) -> int:
         """Longest prefix shared with an earlier prompt: what an append-only (TITO) client gets for free."""
@@ -561,9 +731,12 @@ class FakeServiceClient:
         self._seen_prompts = (self._seen_prompts + [prompt])[-64:]
         return best
 
-    def _new_trainer(self, base_model: str, rank: int | None) -> FakeLoraTrainer:
+    def _check_catalog(self, base_model: str) -> None:
         if self.training_models is not None and base_model not in self.training_models:
-            raise FakeNotFoundError("404: base_model is not in the training base model catalog")
+            raise FakeNotFoundError(f"404: base_model {base_model!r} is not in the model catalog")
+
+    def _new_trainer(self, base_model: str, rank: int | None) -> FakeLoraTrainer:
+        self._check_catalog(base_model)
         if rank is not None and rank not in LORA_RANKS:
             raise FakeBadRequestError(f"400: LoRA rank {rank} is not supported (megatron takes {LORA_RANKS})")
         self._trainers += 1
@@ -598,7 +771,7 @@ class FakeServiceClient:
         self.sampler_requests.append({"model_path": model_path, "base_model": base_model or deploy_base_model,
                                       "training_model_id": training_model_id})
         if base_model or deploy_base_model:
-            _known_to_the_sampling_plane(str(base_model or deploy_base_model))
+            self._check_catalog(str(base_model or deploy_base_model))
         if model_path is None:
             return FakeSampler(self, _Policy(self.vocab_size, self.seed, self._bias), "base")  # no trained delta
         if not (base_model or deploy_base_model):  # deploying trained weights needs the base they came from
@@ -639,3 +812,499 @@ class FakeServiceClient:
             self.closed, self.session_id = status or "", None
 
     close_async = aclose
+
+
+# ===== Managed deployments & /v1/completions fake =====
+
+
+@dataclass
+class FakePage(Generic[T_Item]):
+    """Mirrors ``mind_recursive.platform.Page``."""
+
+    items: list[T_Item]
+    total: int
+
+    def __iter__(self):
+        return iter(self.items)
+
+    def __len__(self) -> int:
+        return len(self.items)
+
+
+@dataclass
+class FakeArtifact:
+    """Mirrors ``mind_recursive.platform.Artifact``."""
+
+    artifact_id: str
+    owner_uid: str | None = None
+    kind: str | None = None
+    source: str | None = None
+    uri: str | None = None
+    name: str | None = None
+    base_model: str | None = None
+    upstream: str | None = "mint"
+    execution_id: str | None = None
+    service_session_id: str | None = None
+    training_model_id: str | None = None
+    training_name: str | None = None
+    created_at: int | None = None
+    expires_at: int | None = None
+    expired: bool = False
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @property
+    def is_checkpoint(self) -> bool:
+        return self.kind == "state"
+
+    @property
+    def is_sampler(self) -> bool:
+        return self.kind == "sampler"
+
+    @property
+    def can_train(self) -> bool:
+        return self.is_checkpoint and bool(self.base_model) and not self.expired
+
+    @property
+    def deployable(self) -> bool:
+        return self.is_sampler and bool(self.base_model) and not self.expired
+
+
+@dataclass
+class FakeDeployment:
+    """Mirrors ``mind_recursive.platform.Deployment``."""
+
+    deployment_id: str
+    owner_uid: str | None = None
+    artifact_id: str | None = None
+    artifact_name: str | None = None
+    display_name: str | None = None
+    public_model_id: str | None = None
+    base_model: str | None = None
+    source: str | None = None
+    train_kind: str | None = None
+    desired_state: str | None = None
+    state: str | None = None
+    loaded: bool = False
+    healthy: bool = False
+    route_ready: bool = False
+    resources_released: bool = False
+    route_removed: bool = False
+    is_queued: bool = False
+    created_at: int | None = None
+    updated_at: int | None = None
+    raw: dict[str, Any] = field(default_factory=dict, repr=False)
+
+    @property
+    def ready(self) -> bool:
+        return self.state == "ready"
+
+
+class FakeArtifactsAPI:
+    """Offline ``UserClient.artifacts`` mirroring ``mind_recursive.platform.Artifacts``."""
+
+    def __init__(self, user_client: FakeUserClient):
+        self._user = user_client
+
+    def _all(self) -> list[FakeArtifact]:
+        return list(reversed(self._user._service.artifacts))
+
+    def list(
+        self, *, page: int | None = None, page_size: int | None = None, kind: str | None = None,
+        source: str | None = None, base_model: str | None = None, training_id: str | None = None,
+        keyword: str | None = None,
+    ) -> FakePage[FakeArtifact]:
+        self._user._check_open()
+        items = self._all()
+        if kind is not None:
+            items = [a for a in items if a.kind == kind]
+        if source is not None:
+            items = [a for a in items if a.source == source]
+        if base_model is not None:
+            items = [a for a in items if a.base_model == base_model]
+        if training_id is not None:
+            items = [a for a in items if a.execution_id == training_id or a.service_session_id == training_id]
+        if keyword:
+            needle = keyword.lower()
+            items = [a for a in items if needle in (a.name or "").lower() or needle in (a.uri or "").lower()]
+        total = len(items)
+        p = max(1, int(page or 1))
+        ps = max(1, int(page_size or 20))
+        start = (p - 1) * ps
+        return FakePage([replace(a) for a in items[start: start + ps]], total)
+
+    def get(self, artifact_id: str) -> FakeArtifact:
+        self._user._check_open()
+        for art in self._all():
+            if art.artifact_id == artifact_id:
+                return replace(art)
+        raise FakeNotFoundError(f"404: artifact {artifact_id!r} not found")
+
+    def delete(self, artifact_id: str) -> None:
+        self._user._check_open()
+        live = [d for d in self._user._deployments.values() if d.artifact_id == artifact_id]
+        if live:
+            raise FakeBadRequestError(
+                f"409: artifact {artifact_id!r} is still referenced by deployment {live[0].deployment_id!r}"
+            )
+        arts = self._user._service.artifacts
+        for idx, art in enumerate(arts):
+            if art.artifact_id == artifact_id:
+                del arts[idx]
+                return
+        raise FakeNotFoundError(f"404: artifact {artifact_id!r} not found")
+
+
+class FakeDeploymentsAPI:
+    """Offline ``UserClient.deployments`` mirroring ``mind_recursive.platform.Deployments``.
+
+    Enforces MinT's server constraints:
+    - only ``kind='sampler'`` deployable artifacts can be deployed (no pure base model);
+    - ``create`` returns ``state='pending'`` with ``public_model_id=None`` (idempotent per ``artifact_id``);
+    - ``get`` / ``wait(until='ready')`` assigns a ``public_model_id`` distinct from ``deployment_id``;
+    - ``delete`` refuses ``ready`` / ``pending`` deployments while allowing ``stopped`` / ``failed`` / ``unknown``.
+    """
+
+    def __init__(self, user_client: FakeUserClient):
+        self._user = user_client
+
+    def create(
+        self, *, artifact_id: str, display_name: str | None = None, source: str | None = None,
+    ) -> FakeDeployment:
+        self._user._check_open()
+        art = self._user.artifacts.get(artifact_id)
+        if not art.deployable:
+            raise FakeBadRequestError(f"400: artifact {artifact_id!r} (kind={art.kind!r}) is not a deployable sampler")
+        # Idempotent per artifact_id (matches biz_molfleet/biz.go:240-241,298-300).
+        for existing in self._user._deployments.values():
+            if existing.artifact_id == artifact_id:
+                return replace(existing)
+        self._user._dep_seq += 1
+        seq = self._user._dep_seq
+        dep = FakeDeployment(
+            deployment_id=f"fake-dep-{seq:04d}",
+            artifact_id=artifact_id,
+            artifact_name=art.name,
+            display_name=display_name or "",
+            public_model_id=None,
+            base_model=art.base_model,
+            source=source,
+            desired_state="active",
+            state="pending",
+        )
+        self._user._deployments[dep.deployment_id] = dep
+        return replace(dep)
+
+    def list(
+        self, *, state: str | None = None, page: int | None = None, page_size: int | None = None,
+    ) -> FakePage[FakeDeployment]:
+        self._user._check_open()
+        items = list(self._user._deployments.values())
+        if state is not None:
+            items = [d for d in items if d.state == state]
+        total = len(items)
+        p = max(1, int(page or 1))
+        ps = max(1, int(page_size or 20))
+        start = (p - 1) * ps
+        return FakePage([replace(d) for d in items[start: start + ps]], total)
+
+    def _advance_pending(self, dep: FakeDeployment) -> None:
+        if dep.state == "pending" and dep.desired_state == "active":
+            if self._user.wait_ready_faults:
+                fault = self._user.wait_ready_faults.pop(0)
+                if isinstance(fault, BaseException):
+                    raise fault
+                if isinstance(fault, str):
+                    dep.state = fault
+                    return
+            if dep.public_model_id is None:
+                self._user._pub_seq += 1
+                dep.public_model_id = f"fake-pub-{self._user._pub_seq:04d}"
+            dep.state = "ready"
+            dep.loaded = True
+            dep.healthy = True
+            if self._user.route_ready_delay_polls > 0:
+                self._user.route_ready_delay_polls -= 1
+                dep.route_ready = False
+            else:
+                dep.route_ready = True
+        elif dep.state == "ready" and not dep.route_ready:
+            if self._user.route_ready_delay_polls > 0:
+                self._user.route_ready_delay_polls -= 1
+            else:
+                dep.route_ready = True
+
+    def get(self, deployment_id: str) -> FakeDeployment:
+        self._user._check_open()
+        dep = self._user._deployments.get(deployment_id)
+        if dep is None:
+            raise FakeNotFoundError(f"404: deployment {deployment_id!r} not found (code=170001)")
+        if self._user.auto_ready_on_get:
+            self._advance_pending(dep)
+        return replace(dep)
+
+    def stop(self, deployment_id: str) -> FakeDeployment:
+        self._user._check_open()
+        dep = self._user._deployments.get(deployment_id)
+        if dep is None:
+            raise FakeNotFoundError(f"404: deployment {deployment_id!r} not found (code=170001)")
+        dep.desired_state = "stopped"
+        if dep.state != "failed":
+            dep.state = "stopped"
+        dep.loaded = False
+        dep.healthy = False
+        dep.route_ready = False
+        dep.resources_released = True
+        dep.route_removed = True
+        return replace(dep)
+
+    def start(self, deployment_id: str) -> FakeDeployment:
+        self._user._check_open()
+        dep = self._user._deployments.get(deployment_id)
+        if dep is None:
+            raise FakeNotFoundError(f"404: deployment {deployment_id!r} not found (code=170001)")
+        dep.desired_state = "active"
+        dep.state = "pending"
+        dep.resources_released = False
+        dep.route_removed = False
+        return replace(dep)
+
+    def delete(self, deployment_id: str) -> FakeDeployment:
+        self._user._check_open()
+        dep = self._user._deployments.get(deployment_id)
+        if dep is None:
+            raise FakeNotFoundError(f"404: deployment {deployment_id!r} not found (code=170001)")
+        if dep.state in ("ready", "pending"):
+            raise FakeBadRequestError(
+                f"400: 请先停止部署，待部署已停止后再删除 (deployment={deployment_id}, state={dep.state})"
+            )
+        del self._user._deployments[deployment_id]
+        deleted = replace(dep, state="deleting")
+        self._user.deleted_deployment_ids.append(deployment_id)
+        return deleted
+
+    def wait(
+        self, deployment_id: str, *, until: str = "ready", timeout: float | None = 1800.0,
+        poll_interval: float = 10.0,
+    ) -> FakeDeployment:
+        self._user._check_open()
+        if until not in ("ready", "stopped"):
+            raise ValueError("until must be 'ready' or 'stopped'")
+        dep = self._user._deployments.get(deployment_id)
+        if dep is None:
+            raise FakeNotFoundError(f"404: deployment {deployment_id!r} not found (code=170001)")
+        if until == "ready":
+            self._advance_pending(dep)
+            if dep.state == "ready":
+                dep.route_ready = True
+        else:
+            if dep.state != "failed":
+                dep.state = "stopped"
+            dep.desired_state = "stopped"
+        return replace(dep)
+
+
+class FakeDeploymentSampler:
+    """Offline counterpart of ``DeploymentSampler`` for managed ``POST /v1/completions`` deployments."""
+
+    def __init__(
+        self, user_client: FakeUserClient, policy: _Policy, *, deployment_id: str, public_model_id: str,
+        artifact_id: str, stream_chunk_size: int = 2, not_ready_failures: int = 0, hangs: int = 0,
+    ):
+        self._user = user_client
+        self._service = user_client._service
+        self._policy = policy
+        self.deployment_id = deployment_id
+        self.public_model_id = public_model_id
+        self.artifact_id = artifact_id
+        self.stream_chunk_size = max(1, int(stream_chunk_size))
+        self._not_ready_left = not_ready_failures
+        self._hangs_left = hangs
+        self.stream_faults: list[Any] = []
+        self.sample_calls = 0
+        self.stream_calls = 0
+        self.non_stream_calls = 0
+        self.closed = False
+        self.close_calls = 0
+        self._calls: dict[int, int] = {}
+
+    async def aclose(self) -> None:
+        self.closed = True
+        self.close_calls += 1
+
+    def _check_ready(self) -> None:
+        if self.closed:
+            raise RuntimeError(f"FakeDeploymentSampler for {self.public_model_id} is closed")
+        dep = self._user._deployments.get(self.deployment_id)
+        if dep is None or dep.state != "ready" or dep.public_model_id != self.public_model_id:
+            raise FakeNotFoundError(f"404: Model not found ({self.public_model_id})")
+
+    async def sample_completions_async(
+        self, prompt_ids: Sequence[int], sampling_params: Mapping[str, Any], *,
+        topk_sample_logprobs: int = 0, timeout_s: float = 1200.0,
+        stream: bool = True, stream_retries: int = 1,
+    ) -> Any:
+        from .client import (
+            COMPLETIONS_ALLOWED_PARAMS,
+            CompletionsAPIError,
+            MintCallTimeoutError,
+            SampledTokens,
+            StreamTruncatedError,
+            is_transient_error,
+        )
+
+        if topk_sample_logprobs > 0:
+            raise FakeBadRequestError(
+                "/v1/completions top_logprobs returns decoded text keys rather than integer token IDs and "
+                "cannot supply topk_sample_logprobs (needed by score_centering)"
+            )
+        unknown = sorted(set(sampling_params) - COMPLETIONS_ALLOWED_PARAMS)
+        if unknown:
+            raise TypeError(f"unsupported /v1/completions sampling_params key(s): {', '.join(unknown)}")
+        ids = [int(t) for t in prompt_ids]
+        if not ids:
+            raise FakeBadRequestError("400: empty prompt")
+        if sampling_params.get("stop") and sampling_params.get("stop_tokens"):
+            raise ValueError("pass stop or stop_tokens, not both")
+
+        max_tokens = int(sampling_params.get("max_tokens") or 512)
+        temperature = float(1.0 if sampling_params.get("temperature") is None else sampling_params["temperature"])
+        top_p = float(1.0 if sampling_params.get("top_p") is None else sampling_params["top_p"])
+        top_k_raw = sampling_params.get("top_k")
+        top_k = int(top_k_raw) if top_k_raw is not None else -1
+        _require_finite("sampling_params", [temperature, top_p])
+        stop_ids = {self._service.eos_token_id, *(int(t) for t in (sampling_params.get("stop_tokens") or []))}
+
+        for attempt in range(stream_retries + 1):
+            try:
+                async with asyncio.timeout(timeout_s) as deadline:
+                    self._check_ready()
+                    self.sample_calls += 1
+                    if stream:
+                        self.stream_calls += 1
+                    else:
+                        self.non_stream_calls += 1
+                    if self._hangs_left > 0:
+                        self._hangs_left -= 1
+                        await asyncio.Event().wait()
+                    if self._not_ready_left > 0:
+                        self._not_ready_left -= 1
+                        raise CompletionsAPIError(
+                            "Deployment upstream request failed", status=503,
+                            request_id=f"fake-req-{self.deployment_id}-{self.sample_calls}",
+                        )
+                    fault = self.stream_faults.pop(0) if self.stream_faults else None
+                    if fault == "truncate":
+                        raise StreamTruncatedError(
+                            "completions stream ended before [DONE]",
+                            request_id=f"fake-req-{self.deployment_id}-{self.sample_calls}",
+                        )
+                    if fault == "missing_finish":
+                        raise StreamTruncatedError(
+                            "completions stream ended without finish_reason",
+                            request_id=f"fake-req-{self.deployment_id}-{self.sample_calls}",
+                        )
+                    if isinstance(fault, BaseException):
+                        raise fault
+
+                    context = _fingerprint(ids)
+                    call = self._calls.get(context, 0)
+                    self._calls[context] = call + 1
+                    seed = zlib.crc32(f"{self._service.seed}:{self.public_model_id}:{context}:{call}".encode())
+                    helper = FakeSampler(self._service, self._policy, self.public_model_id)
+                    seq = helper._generate(
+                        ids[-1], context, random.Random(seed), max_tokens, temperature, top_p, top_k, stop_ids, 0,
+                    )
+                    # Simulate multi-token SSE chunk assembly when streaming.
+                    tokens: list[int] = []
+                    logprobs: list[float] = []
+                    if stream:
+                        for i in range(0, len(seq.tokens), self.stream_chunk_size):
+                            tokens.extend(seq.tokens[i: i + self.stream_chunk_size])
+                            logprobs.extend(seq.logprobs[i: i + self.stream_chunk_size])
+                    else:
+                        tokens = list(seq.tokens)
+                        logprobs = list(seq.logprobs)
+                    return SampledTokens(
+                        tokens=tokens,
+                        logprobs=logprobs,
+                        stop_reason=seq.stop_reason,
+                        prompt_cache_hit_tokens=self._service._cache_hit(ids),
+                        latency_s=0.0,
+                        request_id=f"fake-req-{self.deployment_id}-{self.sample_calls}",
+                    )
+            except TimeoutError as exc:
+                if deadline.expired():
+                    raise MintCallTimeoutError(f"sample did not return within {timeout_s:g} s") from exc
+                raise
+            except Exception as exc:
+                if attempt >= stream_retries or not is_transient_error(exc):
+                    raise
+        raise AssertionError("unreachable")  # pragma: no cover
+
+    async def sample_async(self, prompt: Any, num_samples: int = 1, sampling_params: Any = None, *,
+                           topk_sample_logprobs: int = 0) -> FakeSampleResponse:
+        if num_samples != 1:
+            raise ValueError(f"FakeDeploymentSampler.sample_async supports num_samples=1, got {num_samples}")
+        ids = _ints(prompt)
+        params: dict[str, Any] = {}
+        if isinstance(sampling_params, Mapping):
+            params = dict(sampling_params)
+        elif sampling_params is not None:
+            for key in ("max_tokens", "temperature", "top_p", "top_k", "seed", "stop", "stop_tokens"):
+                val = getattr(sampling_params, key, None)
+                if val is not None:
+                    params[key] = val
+        sampled = await self.sample_completions_async(
+            ids, params, topk_sample_logprobs=topk_sample_logprobs, stream=False, stream_retries=0,
+        )
+        return FakeSampleResponse(
+            sequences=[FakeSampledSequence(sampled.tokens, sampled.logprobs, sampled.stop_reason)],
+            prompt_cache_hit_tokens=sampled.prompt_cache_hit_tokens,
+        )
+
+
+class FakeUserClient:
+    """Offline ``mind_recursive.UserClient`` wired to a ``FakeServiceClient``."""
+
+    def __init__(self, service: FakeServiceClient | None = None, *, stream_chunk_size: int = 2,
+                 not_ready_failures: int = 0, warmup_hangs: int = 0,
+                 auto_ready_on_get: bool = True, route_ready_delay_polls: int = 0):
+        self._service = service if service is not None else FakeServiceClient()
+        self._stream_chunk_size = max(1, int(stream_chunk_size))
+        self._not_ready_failures = not_ready_failures
+        self._warmup_hangs = warmup_hangs
+        self.auto_ready_on_get = auto_ready_on_get
+        self.route_ready_delay_polls = max(0, int(route_ready_delay_polls))
+        self._deployments: dict[str, FakeDeployment] = {}
+        self._dep_seq = 0
+        self._pub_seq = 0
+        self.deleted_deployment_ids: list[str] = []
+        self.wait_ready_faults: list[BaseException | str] = []
+        self.created_samplers: list[FakeDeploymentSampler] = []
+        self.closed = False
+        self.artifacts = FakeArtifactsAPI(self)
+        self.deployments = FakeDeploymentsAPI(self)
+
+    def _check_open(self) -> None:
+        if self.closed:
+            raise FakeConfigurationError("this UserClient has been closed")
+
+    def make_deployment_sampler(
+        self, *, deployment_id: str, public_model_id: str, artifact_id: str,
+    ) -> FakeDeploymentSampler:
+        art = self.artifacts.get(artifact_id)
+        policy = (
+            self._service.saved[art.uri]
+            if art.uri and art.uri in self._service.saved
+            else self._service._policy.snapshot()
+        )
+        sampler = FakeDeploymentSampler(
+            self, policy, deployment_id=deployment_id, public_model_id=public_model_id,
+            artifact_id=artifact_id, stream_chunk_size=self._stream_chunk_size,
+            not_ready_failures=self._not_ready_failures, hangs=self._warmup_hangs,
+        )
+        self.created_samplers.append(sampler)
+        return sampler
+
+    def close(self) -> None:
+        self.closed = True

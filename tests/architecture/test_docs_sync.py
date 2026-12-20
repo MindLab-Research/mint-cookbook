@@ -18,6 +18,7 @@ README = REPO_ROOT / "README.md"
 AGENTS = REPO_ROOT / "AGENTS.md"
 RECIPES_README = REPO_ROOT / "recipes" / "README.md"
 EXPERIMENTS_README = REPO_ROOT / "experiments" / "README.md"
+PUBLIC_MANIFEST = REPO_ROOT.parent / ".github" / "scripts" / "cookbook-public-files.txt"
 SMOKE_TEST = REPO_ROOT / "tests" / "smoke" / "test_sync_rl.py"
 CHECKED_DOCS = [README, ARCHITECTURE_DOC, RECIPES_README, EXPERIMENTS_README, AGENTS]
 MAX_LINES = {README: 90, ARCHITECTURE_DOC: 250, RECIPES_README: 40, EXPERIMENTS_README: 40}
@@ -86,6 +87,26 @@ def ignored_by_git(refs: list[str], *, cwd: Path = REPO_ROOT) -> set[str]:
     return set(result.stdout.splitlines()) if result.returncode == 0 else set()
 
 
+def public_manifest_paths(manifest: Path = PUBLIC_MANIFEST) -> set[str] | None:
+    """Paths allowlisted for the standalone public export, or ``None`` when running outside the monorepo."""
+    if not manifest.is_file():
+        return None
+    return {line.split("\t", 1)[1] for line in manifest.read_text("utf-8").splitlines() if "\t" in line}
+
+
+def unexported_task_dirs(root: Path, public_paths: set[str] | None, *, repo_root: Path = REPO_ROOT) -> set[str]:
+    """Subdirectories under ``recipes/`` or ``experiments/`` that have no file in the public allowlist."""
+    if public_paths is None or not root.is_dir():
+        return set()
+    root_name = root.relative_to(repo_root).as_posix()
+    return {
+        entry.name
+        for entry in root.iterdir()
+        if entry.is_dir() and entry.name != "__pycache__"
+        and not any(path.startswith(f"{root_name}/{entry.name}/") for path in public_paths)
+    }
+
+
 def module_references(text: str) -> set[str]:
     return set(re.findall(r"\bmint_cookbook(?:\.\w+)+", text))
 
@@ -123,6 +144,21 @@ def test_a_missing_path_is_excused_only_when_git_ignores_it(tmp_path):
     assert ignored_by_git([], cwd=cwd) == set()
 
 
+def test_unexported_task_dirs_identifies_only_private_incubators(tmp_path):
+    """In a standalone export (no public manifest) every task directory is checked; in a monorepo, a task
+    directory with no allowlisted file stays out of the public tree docs until it enters the allowlist."""
+    for rel in ("experiments/public_exp", "experiments/private_exp", "recipes/public_rec", "recipes/private_rec"):
+        (tmp_path / rel).mkdir(parents=True)
+    manifest = tmp_path / "cookbook-public-files.txt"
+    assert public_manifest_paths(manifest) is None
+    assert unexported_task_dirs(tmp_path / "experiments", None, repo_root=tmp_path) == set()
+    manifest.write_text("100644\texperiments/public_exp/README.md\n100644\trecipes/public_rec/train.py\n", "utf-8")
+    allowed = public_manifest_paths(manifest)
+    assert allowed == {"experiments/public_exp/README.md", "recipes/public_rec/train.py"}
+    assert unexported_task_dirs(tmp_path / "experiments", allowed, repo_root=tmp_path) == {"private_exp"}
+    assert unexported_task_dirs(tmp_path / "recipes", allowed, repo_root=tmp_path) == {"private_rec"}
+
+
 # ===== The documented tree =====
 
 
@@ -136,17 +172,24 @@ def test_every_path_in_the_architecture_tree_exists():
 def test_architecture_tree_covers_the_package_recipes_experiments_and_tests():
     """Adding a module, a recipe or experiment file, or a test directory without documenting it fails here."""
     documented = set(parse_tree(ARCHITECTURE_DOC.read_text("utf-8")))
+    public_paths = public_manifest_paths()
+    private_dirs = {root.name: unexported_task_dirs(root, public_paths)
+                    for root in (REPO_ROOT / "recipes", REPO_ROOT / "experiments")}
     expected = {"recipes/", "experiments/"}
     for root in (REPO_ROOT / "src", REPO_ROOT / "recipes", REPO_ROOT / "experiments"):
         for path in root.rglob("*"):
             if "__pycache__" in path.parts or path.name == "__init__.py" or path.suffix == ".pyc":
                 continue
+            rel = path.relative_to(REPO_ROOT)
+            if len(rel.parts) >= 2 and rel.parts[1] in private_dirs.get(rel.parts[0], set()):
+                continue
             if path.is_dir() or path.suffix in {".py", ".md"}:
-                expected.add(path.relative_to(REPO_ROOT).as_posix() + ("/" if path.is_dir() else ""))
+                expected.add(rel.as_posix() + ("/" if path.is_dir() else ""))
     for kind in ("unit", "architecture", "smoke"):
         expected.add(f"tests/{kind}/")
     expected |= {f"tests/unit/{p.name}/" for p in (REPO_ROOT / "tests" / "unit").iterdir()
                  if p.is_dir() and p.name != "__pycache__"}
+    expected -= ignored_by_git(sorted(expected))  # downloaded data and run outputs are not part of the tree
     assert not expected - documented, f"add to the tree in docs/architecture.md: {sorted(expected - documented)}"
 
 
@@ -254,9 +297,14 @@ def test_the_readme_example_runs_offline_as_printed():
 
 
 def test_tree_readmes_list_what_they_hold_and_state_their_one_criterion():
+    public_paths = public_manifest_paths()
     for readme in (RECIPES_README, EXPERIMENTS_README):
         root, text = readme.parent, readme.read_text("utf-8")
-        held = sorted(p.name for p in root.iterdir() if p.is_dir() and p.name != "__pycache__")
+        private = unexported_task_dirs(root, public_paths)
+        missing_readme = [name for name in sorted(private) if not (root / name / "README.md").is_file()]
+        assert not missing_readme, f"{root.name}/ unexported directories missing README.md: {missing_readme}"
+        held = sorted(p.name for p in root.iterdir()
+                      if p.is_dir() and p.name != "__pycache__" and p.name not in private)
         unlisted = [name for name in held if f"`{root.name}/{name}/`" not in text]
         assert not unlisted, f"{root.name}/README.md does not list: {unlisted}"
         assert "docs/architecture.md" in text and "src/mint_cookbook/" in text

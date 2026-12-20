@@ -14,13 +14,15 @@ from typing import Any, Protocol, runtime_checkable
 
 @runtime_checkable
 class Sampler(Protocol):
-    """What rollouts sample from: the ``sample_async`` of ``mind_recursive.Sampler``.
+    """What rollouts sample from: the sampling surface of ``mind_recursive.Sampler``.
 
-    ``prompt`` is a ``ModelInput``, ``sampling_params`` a ``SamplingParams``; the response carries
-    ``sequences[i].tokens`` / ``.logprobs`` / ``.stop_reason`` / ``.topk_logprobs`` and
-    ``prompt_cache_hit_tokens``. Rollout code does not call this directly: it calls
-    ``client.sample_tokens_async``, which builds the SDK types, applies the deadline and returns a
-    ``SampledTokens``.
+    ``prompt`` is a ``ModelInput``, ``sampling_params`` a ``SamplingParams``; ``sample_async`` returns a
+    response with ``sequences[i].tokens`` / ``.logprobs`` / ``.stop_reason`` / ``.topk_logprobs`` and
+    ``prompt_cache_hit_tokens``. Samplers that also expose ``fleet_model_id`` and
+    ``sample_stream_async`` are driven over native token streaming by default
+    (``client.sample_tokens_async(..., stream=True)``); pass ``stream=False`` for ``sample_async``.
+    Rollout code does not call these methods directly: it calls ``client.sample_tokens_async``, which
+    builds the SDK types, applies the deadline and returns a ``SampledTokens``.
     """
 
     async def sample_async(self, prompt: Any, num_samples: int = 1, sampling_params: Any = None, *,
