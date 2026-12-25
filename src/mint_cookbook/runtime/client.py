@@ -772,6 +772,19 @@ async def create_trainer(service_client: Any, base_model: str, *, rank: int | No
     return await call_async(call, timeout_s=timeout_s, what="create_trainer")
 
 
+async def load_trainer_state(trainer: Any, path: str, *, timeout_s: float = DEFAULT_TRAIN_TIMEOUT_S) -> Any:
+    """Load weights and optimizer into a live trainer (``LoraTrainer.load_state_with_optimizer_async``).
+
+    Resume this way after ``create_trainer`` without ``state_path``: the trainer is created first, then the
+    checkpoint is loaded. ``create_trainer(state_path=...)`` still uses ``create_model_from_state``.
+    """
+    if not path:
+        raise ValueError("load_trainer_state needs a checkpoint path")
+    return await call_async(
+        trainer.load_state_with_optimizer_async(path), timeout_s=timeout_s, what="load_state_with_optimizer",
+    )
+
+
 def sampler_model_name(base_model: str) -> str:
     """Return the canonical Model Catalog name used to deploy a sampler for ``base_model``.
 
@@ -805,24 +818,31 @@ async def create_sampler(service_client: Any, *, base_model: str, model_path: st
 
 
 async def save_training_state(trainer: Any, name: str, *, ttl_seconds: int | None = CHECKPOINT_TTL_S,
-                              timeout_s: float = DEFAULT_TRAIN_TIMEOUT_S) -> str:
+                              timeout_s: float = DEFAULT_TRAIN_TIMEOUT_S, overwrite: bool = False) -> str:
     """Save weights and optimizer state (``LoraTrainer.save_state_async``) and return the ``mint://`` path
     ``create_trainer(state_path=...)`` resumes from. ``name`` must be new within the training run and
     URL-safe. The checkpoint expires after ``ttl_seconds`` (``None``: the server decides). Like every
     trainer call it is sent once: on ``timeout_s`` it is cancelled, not repeated."""
-    path = await call_async(trainer.save_state_async(name, ttl_seconds), timeout_s=timeout_s, what="save_state")
+    save = trainer.save_state_async(name, ttl_seconds, overwrite=True) if overwrite else trainer.save_state_async(
+        name, ttl_seconds
+    )
+    path = await call_async(save, timeout_s=timeout_s, what="save_state")
     if not path:
         raise RuntimeError(f"save_state({name!r}) returned no checkpoint path")
     return str(path)
 
 
 async def save_weights_only(trainer: Any, name: str, *, ttl_seconds: int | None = None,
-                            timeout_s: float = DEFAULT_TRAIN_TIMEOUT_S) -> str:
+                            timeout_s: float = DEFAULT_TRAIN_TIMEOUT_S, overwrite: bool = False) -> str:
     """Save the weights alone (``LoraTrainer.save_weights_only_async``) and return the ``mint://`` path
     to sample (``create_sampler(model_path=...)``) or deploy. The SDK reserves names starting with
     ``ephemeral`` for the throwaway exports of ``publish_sampler_weights``."""
-    path = await call_async(trainer.save_weights_only_async(name, ttl_seconds), timeout_s=timeout_s,
-                            what="save_weights_only")
+    save = (
+        trainer.save_weights_only_async(name, ttl_seconds, overwrite=True)
+        if overwrite
+        else trainer.save_weights_only_async(name, ttl_seconds)
+    )
+    path = await call_async(save, timeout_s=timeout_s, what="save_weights_only")
     if not path:
         raise RuntimeError(f"save_weights_only({name!r}) returned no weights path")
     return str(path)

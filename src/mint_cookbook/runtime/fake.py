@@ -619,7 +619,7 @@ class FakeLoraTrainer:
                 for tok, value in row.items():
                     theta[tok] = theta.get(tok, 0.0) - self._service.step_size * value / peak
         self.optim_steps += 1
-        return {"grad_peak": peak}
+        return {"grad_peak": peak, "grad_norm": peak}
 
     def _refuse_all_zero_adapter(self) -> None:
         if self.optim_steps and not any(value for row in self._policy.theta.values() for value in row.values()):
@@ -638,6 +638,16 @@ class FakeLoraTrainer:
             uri=path, name=name, base_model=self.base_model, training_model_id=self.model_id,
         )
         return path
+
+    async def load_weights_async(self, path: str, *, optimizer: bool = True) -> dict[str, Any]:
+        if "/checkpoints/" not in str(path) or path not in self._service.saved:
+            raise FakeRequestFailedError(f"{path!r} is not a saved training state", category="user")
+        saved = self._service.saved[path]
+        self._policy.theta = {key: dict(row) for key, row in saved.theta.items()}
+        return {"path": path, "optimizer": bool(optimizer)}
+
+    async def load_state_with_optimizer_async(self, path: str) -> dict[str, Any]:
+        return await self.load_weights_async(path, optimizer=True)
 
     async def save_state_async(self, name: str, ttl_seconds: Any = None, overwrite: bool = False,
                                user_metadata: dict[str, str] | None = None) -> str:

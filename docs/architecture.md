@@ -51,7 +51,11 @@ owns it. `tests/smoke/test_sync_rl.py` is the executable manual, and `README.md`
 ├── recipes/                    # graduated: reproduced on real MinT
 │   └── README.md
 ├── experiments/                # incubator: free-form control flow
-│   └── README.md
+│   ├── README.md
+│   └── single-turn-rl/         # single-prompt GRPO with a local score table
+│       ├── README.md
+│       ├── task.py
+│       └── train.py
 ├── tests/
 │   ├── architecture/           # layering, docs sync, packaging, PII guard
 │   ├── smoke/                  # the flat sync RL loop, SFT, forward-only

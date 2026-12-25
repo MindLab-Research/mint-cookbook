@@ -29,4 +29,4 @@ An experiment can do either without the other; see `docs/architecture.md`.
 
 ## Experiments
 
-None yet. List each one here as `experiments/<name>/` with a one-line description.
+- `experiments/single-turn-rl/`: single-prompt GRPO with a local score table.
