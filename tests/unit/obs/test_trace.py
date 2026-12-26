@@ -123,3 +123,115 @@ def test_the_run_writer_guards_the_timeline_file_too(tmp_path):
 def test_trace_is_a_leaf_of_the_package():
     imports = [line for line in inspect.getsource(trace_module).splitlines() if line.startswith(("from .", "from .."))]
     assert imports == ["from .run import EVENTS_FILE, scrub"]
+
+
+def test_instant_and_counter_events_schema_scrubbing_and_reader_compat(tmp_path, monkeypatch):
+    monkeypatch.setenv("MINT_BASE_URL", "http://mint.internal.test")
+    recorder = TraceRecorder.in_run_dir(tmp_path)
+    start = time.monotonic()
+    recorder.complete("rollout", "rollout", start, start + 0.1, tid=0, rollout_id="g1/r000")
+    recorder.instant("group_ready", cat="async", pid=0, tid=0, scope="g",
+                     args={"group_id": "g1", "api_key": "sk-secret", "empty": None})
+    recorder.counter("buffer", {"ready": 4, "running": 2}, cat="async", pid=0, tid=0)
+    # Path=None recorder writes nothing for instant/counter either.
+    noop = TraceRecorder(None)
+    noop.instant("noop")
+    noop.counter("buffer", {"ready": 1, "running": 0})
+
+    # Unknown ph is ignored gracefully; X, i, C are all read in order.
+    with recorder.path.open("a", encoding="utf-8") as handle:
+        handle.write(json.dumps({"name": "unknown", "ph": "Z", "ts": 10}) + "\n")
+        handle.write(json.dumps({"name": "meta", "ph": "M", "pid": 1, "tid": 0}) + "\n")
+
+    events = read_events(recorder.path)
+    assert [e["ph"] for e in events] == ["X", "i", "C"]
+    inst = events[1]
+    assert (inst["name"], inst["cat"], inst["ph"], inst["s"], inst["pid"], inst["tid"]) == (
+        "group_ready", "async", "i", "g", 0, 0)
+    assert inst["ts"] >= 0 and inst["args"] == {"group_id": "g1", "api_key": "***"}
+    cnt = events[2]
+    assert (cnt["name"], cnt["cat"], cnt["ph"], cnt["pid"], cnt["tid"]) == ("buffer", "async", "C", 0, 0)
+    assert cnt["ts"] >= 0 and cnt["args"] == {"ready": 4, "running": 2}
+
+
+def test_chrome_trace_repacks_overlapping_tracks_and_emits_buffer_counters():
+    # Overlapping rollout spans on pid=2, tid=0 (non-nested crossing overlap) + non-overlapping step/trainer/eval.
+    raw = [
+        {"name": "step 1", "cat": "step", "ph": "X", "pid": 1, "tid": 0, "ts": 0, "dur": 400_000, "args": {"step": 1}},
+        {"name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": 0, "ts": 10_000, "dur": 100_000,
+         "args": {"rollout_id": "g1/r000", "slot": 1}},
+        {"name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": 0, "ts": 50_000, "dur": 120_000,
+         "args": {"rollout_id": "g2/r000", "slot": 2}},
+        {"name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": 0, "ts": 115_000, "dur": 80_000,
+         "args": {"rollout_id": "g3/r000", "slot": 3}},
+        {"name": "forward_backward", "cat": "trainer", "ph": "X", "pid": 3, "tid": 0, "ts": 200_000, "dur": 100_000,
+         "args": {"step": 1}},
+        {"name": "eval", "cat": "eval", "ph": "X", "pid": 5, "tid": 1, "ts": 310_000, "dur": 50_000,
+         "args": {"step": 1}},
+    ]
+    before = json.dumps(raw)
+    trace = chrome_trace(raw)
+    assert json.dumps(raw) == before  # pure: input not mutated
+
+    te = trace["traceEvents"]
+    threads = {(e["pid"], e["tid"]): e["args"]["name"]
+               for e in te if e.get("ph") == "M" and e.get("name") == "thread_name"}
+    # pid=2 had non-nested overlaps -> repacked into 2 disjoint workers named worker 0, worker 1.
+    assert threads[(2, 0)] == "worker 0" and threads[(2, 1)] == "worker 1"
+    assert (2, 2) not in threads  # g3 starts at 115k after g1 ends at 110k -> fits in worker 0
+    # Non-overlapping tracks keep their original names.
+    assert threads[(1, 0)] == "step" and threads[(3, 0)] == "trainer" and threads[(5, 1)] == "slot 1"
+
+    rollout_spans = [e for e in te if e.get("ph") == "X" and e.get("pid") == 2]
+    assert [e["tid"] for e in rollout_spans] == [0, 1, 0]
+
+    # Standalone derived "C" buffer {ready, running} events are named "buffer (est.)" (P2-2).
+    buf_events = [e for e in te if e.get("ph") == "C" and e.get("name") == "buffer (est.)"]
+    assert len(buf_events) >= 3
+    assert all("ready" in e["args"] and "running" in e["args"] for e in buf_events)
+    assert max(e["args"]["running"] for e in buf_events) == 2
+
+    # P1-2: repack_overlaps=False preserves original tid slots for in-app sync Timeline.
+    unrepacked = chrome_trace(raw, repack_overlaps=False, is_async=False)
+    unrep_threads = {(e["pid"], e["tid"]): e["args"]["name"]
+                     for e in unrepacked["traceEvents"] if e.get("ph") == "M" and e.get("name") == "thread_name"}
+    assert unrep_threads[(2, 0)] == "slot 0" and (2, 1) not in unrep_threads
+    assert [e for e in unrepacked["traceEvents"] if e.get("ph") == "C"] == []
+
+    # P2-1: Overlapping sync rollout spans (carrying args.step, no async instants) emit ZERO "C" buffer events!
+    sync_overlap = [
+        {"name": "step 1", "cat": "step", "ph": "X", "pid": 1, "tid": 0, "ts": 0, "dur": 200_000, "args": {"step": 1}},
+        {"name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": 0, "ts": 10_000, "dur": 100_000,
+         "args": {"step": 1, "slot": 0}},
+        {"name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": 0, "ts": 50_000, "dur": 120_000,
+         "args": {"step": 1, "slot": 0}},
+    ]
+    sync_trace = chrome_trace(sync_overlap)
+    assert [e for e in sync_trace["traceEvents"] if e.get("ph") == "C"] == []
+    sync_threads = {(e["pid"], e["tid"]): e["args"]["name"]
+                    for e in sync_trace["traceEvents"] if e.get("ph") == "M" and e.get("name") == "thread_name"}
+    assert sync_threads[(2, 0)] == "worker 0" and sync_threads[(2, 1)] == "worker 1"
+
+    # P2-2: Explicit reconciled buffer_counters passed by viewer emit exact "buffer" track.
+    reconciled = [{"name": "buffer", "cat": "async", "ph": "C", "pid": 0, "tid": 0, "ts": 50_000,
+                   "args": {"ready": 18, "running": 2}}]
+    rec_trace = chrome_trace(raw, buffer_counters=reconciled, is_async=True)
+    rec_buf = [e for e in rec_trace["traceEvents"] if e.get("ph") == "C"]
+    assert len(rec_buf) == 1 and rec_buf[0]["name"] == "buffer" and rec_buf[0]["args"] == {"ready": 18, "running": 2}
+
+    # Explicit "C" buffer events in events.jsonl are preserved without synthesizing duplicates.
+    with_explicit = [*raw, {"name": "buffer", "cat": "async", "ph": "C", "pid": 0, "tid": 0, "ts": 15_000,
+                            "args": {"ready": 7, "running": 3}}]
+    trace_exp = chrome_trace(with_explicit)
+    exp_buf = [e for e in trace_exp["traceEvents"] if e.get("ph") == "C" and e.get("name") == "buffer"]
+    assert len(exp_buf) == 1 and exp_buf[0]["args"] == {"ready": 7, "running": 3}
+
+    # Properly nested spans on one track are NOT treated as non-nested overlaps.
+    nested = [
+        {"name": "outer", "cat": "rollout", "ph": "X", "pid": 2, "tid": 0, "ts": 0, "dur": 100, "args": {"step": 1}},
+        {"name": "inner", "cat": "rollout", "ph": "X", "pid": 2, "tid": 0, "ts": 20, "dur": 30, "args": {"step": 1}},
+    ]
+    nested_trace = chrome_trace(nested)
+    nested_threads = {(e["pid"], e["tid"]): e["args"]["name"]
+                      for e in nested_trace["traceEvents"] if e.get("ph") == "M" and e.get("name") == "thread_name"}
+    assert nested_threads == {(2, 0): "slot 0"}

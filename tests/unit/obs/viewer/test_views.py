@@ -299,7 +299,9 @@ def test_the_demo_snapshot_is_strict_json_and_its_numbers_agree_with_the_files(d
         assert kpis["policy_version"] == max(row["policy_version"] for row in records.checkpoints)
         assert snapshot["run"]["status"] == "finished" and snapshot["version"].endswith("-finished")
         assert [entry["step"] for entry in snapshot["steps"]] == list(range(1, 9))
-        assert all(set(entry["phases"]) >= {"rollout", "train"} and entry["total_s"] > 0 for entry in snapshot["steps"])
+        expected_wait = "buffer_wait" if run_id == "demo-async-rl" else "rollout"
+        assert all(set(entry["phases"]) >= {expected_wait, "train"} and entry["total_s"] > 0
+                   for entry in snapshot["steps"])
         assert sum(sum(entry["cells"].values()) for entry in snapshot["steps"]) == kpis["rollouts"]
         assert len(snapshot["groups"]) == 32 and all(len(group["cells"]) == 6 for group in snapshot["groups"])
         assert snapshot["num_events"] == len(records.events) > 100
@@ -643,15 +645,20 @@ def test_the_demo_overview_has_six_cards_and_six_panels_that_agree_with_the_file
     for run_id in store.run_ids():
         records = store.records(run_id)
         payload = overview_of(demo_root, run_id)
-        assert set(payload) == {"eval_only", "train_steps", "steps", "kpis", "panels", "health", "checkpoints"}
+        is_async = run_id == "demo-async-rl"
+        assert set(payload) == {
+            "eval_only", "is_async", "train_steps", "steps", "kpis", "panels", "health", "checkpoints",
+        }
+        assert payload["is_async"] is is_async
         assert [item["key"] for item in payload["kpis"]] == list(views.CARDS) and len(views.CARDS) == 6
-        assert [item["key"] for item in payload["panels"]] == list(views.PANELS) and len(views.PANELS) == 6
+        expected_panels = list(views.PANELS) + (list(views.ASYNC_PANELS) if is_async else [])
+        assert [item["key"] for item in payload["panels"]] == expected_panels
         assert all(set(item) == CARD_KEYS and item["unit"] in UNITS for item in payload["kpis"])
-        assert all(set(item) == PANEL_KEYS for item in payload["panels"])
+        assert all(set(item) - {"extraLines"} == PANEL_KEYS for item in payload["panels"])
         assert {item["kind"] for item in payload["panels"]} == {"lines", "stack"}
         for item in payload["panels"]:
-            assert item["series"] and item["empty"] is None, item["key"]  # the demo fills every panel
-            for drawn in item["series"]:
+            assert (item["series"] or item.get("extraLines")) and item["empty"] is None, item["key"]
+            for drawn in (*item["series"], *item.get("extraLines", ())):
                 assert set(drawn) == SERIES_KEYS and drawn["unit"] in UNITS
                 assert drawn["axis"] in ("left", "right")
                 steps = [step for step, _ in drawn["points"]]
@@ -716,14 +723,16 @@ def test_the_demo_overview_has_six_cards_and_six_panels_that_agree_with_the_file
         # 6. the phases of each step add up to the step
         timing = panel(payload, "timing")
         assert timing["kind"] == "stack" and timing["compare"] is False
-        assert {item["key"] for item in timing["series"]} >= {"rollout", "train", "publish", "eval", "mismatch_probe"}
+        expected_wait = "buffer_wait" if is_async else "rollout"
+        assert {item["key"] for item in timing["series"]} >= {expected_wait, "train", "publish", "eval", "probe"}
         for row in records.metrics:
             stacked = sum(value for item in timing["series"] for step, value in item["points"] if step == row["step"])
             assert stacked == pytest.approx(row["timing_s/step"])
-        assert {tip["label"] for tip in timing["tips"]} == {"step total", "prompt cache hit", "tokens"}
+        assert {tip["label"] for tip in timing["tips"]} >= {"step total", "prompt cache hit", "tokens"}
         clock = card(payload, "step_time")
         assert (clock["value"], clock["unit"], clock["step"]) == (records.metrics[-1]["timing_s/step"], "secs", 8)
-        assert [sub["value"] for sub in clock["subs"]] == sorted((sub["value"] for sub in clock["subs"]), reverse=True)
+        phase_subs = [sub["value"] for sub in clock["subs"] if sub["unit"] == "secs"]
+        assert phase_subs == sorted(phase_subs, reverse=True)
         # the one-line health summary and the checkpoints
         assert [item["label"] for item in payload["health"]] == ["mismatch k3_kl", "ESS", "infra_fail"]
         assert payload["health"][0]["value"] == records.metrics[-1]["train_infer_mismatch/k3_kl"]
@@ -965,3 +974,361 @@ def test_the_learning_curve_note_matches_what_was_actually_logged(tmp_path):
     assert panel(overview_of(tmp_path, "eval-step0"), "learning")["note"] == "eval: includes the step 0 baseline"
     assert panel(overview_of(tmp_path, "eval-step2"), "learning")["note"] == "eval: no step 0 baseline"
     assert panel(overview_of(tmp_path, "empty"), "learning")["note"] is None
+
+
+def test_learning_curve_prefers_exact_match_rate_for_multi_attempt_eval_and_falls_back_to_pass_at_1(tmp_path):
+    """Multi-attempt evaluations (``eval_k > 1`` or ``math/num_graded > num_total``) with
+    ``math/exact_match_rate`` in ``eval.jsonl`` plot ``eval exact match (all)`` as the primary eval
+    series while keeping ``eval pass@1`` in the tooltip/card note; single-attempt or missing
+    ``math/exact_match_rate`` runs fall back to ``eval pass@1``."""
+    # 1. Multi-attempt via eval_k=8 (with training math/exact_match_rate in metrics.jsonl that must not leak).
+    with RunWriter(tmp_path / "multi-k") as writer:
+        writer.write_run(mode="sync")
+        writer.log_eval({
+            "eval_k": 8, "num_total": 34, "num_attempts": 272, "math/num_graded": 272.0,
+            "pass_at_1": 0.5882352941176471, "math/exact_match_rate": 0.7095588235294118,
+        }, step=0)
+        writer.log_metrics({
+            "critic/rewards/mean": 0.54, "math/exact_match_rate": 0.54, "timing_s/train": 1.0,
+        }, step=1)
+        writer.log_eval({
+            "eval_k": 8, "num_total": 34, "num_attempts": 272, "math/num_graded": 272.0,
+            "pass_at_1": 0.7352941176470589, "math/exact_match_rate": 0.7095588235294118,
+        }, step=5)
+
+    # 2. Multi-attempt inferred from math/num_graded > num_total even without eval_k.
+    with RunWriter(tmp_path / "multi-graded") as writer:
+        writer.write_run(mode="sync")
+        writer.log_eval({
+            "num_total": 34, "math/num_graded": 136.0, "pass_at_1": 0.5, "math/exact_match_rate": 0.65,
+        }, step=0)
+        writer.log_metrics({"critic/rewards/mean": 0.6, "timing_s/train": 1.0}, step=1)
+
+    # 3. Single-attempt (eval_k == 1): falls back to eval pass@1 even when math/exact_match_rate is logged.
+    with RunWriter(tmp_path / "single-k") as writer:
+        writer.write_run(mode="sync")
+        writer.log_eval({
+            "eval_k": 1, "num_total": 87, "num_attempts": 87, "math/num_graded": 87.0,
+            "pass_at_1": 0.8, "math/exact_match_rate": 0.8,
+        }, step=0)
+        writer.log_metrics({"critic/rewards/mean": 0.6, "timing_s/train": 1.0}, step=1)
+
+    # 4. Multi-attempt without math/exact_match_rate: falls back to eval pass@1.
+    with RunWriter(tmp_path / "multi-no-em") as writer:
+        writer.write_run(mode="sync")
+        writer.log_eval({"eval_k": 8, "num_total": 34, "num_attempts": 272, "pass_at_1": 0.6}, step=0)
+        writer.log_metrics({"critic/rewards/mean": 0.6, "timing_s/train": 1.0}, step=1)
+
+    multi = overview_of(tmp_path, "multi-k")
+    lp = panel(multi, "learning")
+    ev_line = line(multi, "learning", "eval_score")
+    assert ev_line["label"] == "eval exact match (all)"
+    assert ev_line["metric"] == "eval/math/exact_match_rate"
+    assert ev_line["points"] == [[0, pytest.approx(0.7095588235294118)], [5, pytest.approx(0.7095588235294118)]]
+    assert lp["axes"]["left"]["label"] == "reward \u00b7 exact match"
+    assert lp["note"] == (
+        "train reward: optimizer steps only \u00b7 eval exact match (all): includes the step 0 baseline"
+    )
+    assert lp["tips"] == [{
+        "label": "eval pass@1", "unit": "pct",
+        "points": [[0, pytest.approx(0.5882352941176471)], [5, pytest.approx(0.7352941176470589)]],
+    }]
+    ev_card = card(multi, "eval_score")
+    assert ev_card["value"] == pytest.approx(0.7095588235294118)
+    assert ev_card["delta"] == pytest.approx(0.0) and ev_card["delta_from"] == 0 and ev_card["step"] == 5
+    assert ev_card["metric"] == "eval/math/exact_match_rate"
+    assert ev_card["note"] == "exact match (all) \u00b7 pass@1 73.5%"
+
+    inferred = overview_of(tmp_path, "multi-graded")
+    assert line(inferred, "learning", "eval_score")["label"] == "eval exact match (all)"
+    assert line(inferred, "learning", "eval_score")["points"] == [[0, 0.65]]
+
+    for name, expected_val in (("single-k", 0.8), ("multi-no-em", 0.6)):
+        fb = overview_of(tmp_path, name)
+        fb_line = line(fb, "learning", "eval_score")
+        assert fb_line["label"] == "eval pass@1" and fb_line["points"] == [[0, expected_val]], name
+        assert panel(fb, "learning")["tips"] == [] and card(fb, "eval_score")["note"] is None, name
+
+
+# ===== Async detection, timing phases, cached historical derivation & 5-swimlane timeline =====
+
+
+def test_is_async_run_distinguishes_sync_zeros_from_true_async():
+    assert views.is_async_run({"mode": "async"}, []) is True
+    assert views.is_async_run({"config": {"mode": "async"}}, []) is True
+    assert views.is_async_run({"mode": "sync"}, [{"async/in_flight_groups": 12}]) is False
+    assert views.is_async_run({"config": {"mode": "sync"}}, [{"async/in_flight_groups": 12}]) is False
+    # Zero-valued async/* keys (logged by sync runs) must NEVER trigger async detection.
+    zero_metrics = [{"step": 1, "async/in_flight_groups": 0, "async/completed_backlog": 0, "async/staleness_mean": 0.0}]
+    assert views.is_async_run({}, zero_metrics) is False
+    assert views.is_async_run({}, {1: zero_metrics[0]}) is False
+    # Missing mode with positive async/in_flight_groups -> async.
+    pos_metrics = [{"step": 1, "async/in_flight_groups": 4}]
+    assert views.is_async_run({}, pos_metrics) is True
+    assert views.is_async_run({}, {1: pos_metrics[0]}) is True
+
+
+def test_drift_probe_folded_into_probe_and_async_timing_excludes_rollout_wall_and_double_count(tmp_path):
+    # Sync run with both drift_probe and mismatch_probe folded into `probe`.
+    with RunWriter(tmp_path / "sync-probe") as w:
+        w.write_run(mode="sync")
+        w.log_metrics({"timing_s/rollout": 10.0, "timing_s/train": 5.0, "timing_s/drift_probe": 2.0,
+                       "timing_s/mismatch_probe": 1.0, "timing_s/step": 18.0}, step=1)
+    sync_ov = overview_of(tmp_path, "sync-probe")
+    assert sync_ov["is_async"] is False
+    assert [p["key"] for p in sync_ov["panels"]] == list(views.PANELS)
+    sync_timing = panel(sync_ov, "timing")
+    assert [s["key"] for s in sync_timing["series"]] == ["rollout", "train", "probe"]
+    assert line(sync_ov, "timing", "probe")["points"] == [[1, 3.0]]
+    assert line(sync_ov, "timing", "probe")["label"] == "probe"
+
+    # Async run: step 1 has legacy timing_s/rollout only; step 2 has BOTH timing_s/buffer_wait and timing_s/rollout
+    # (must NOT double-count!), plus timing_s/rollout_wall (must NOT stack!) and timing_s/drift_probe.
+    with RunWriter(tmp_path / "async-timing") as w:
+        w.write_run(mode="async", config={"groups_per_step": 4, "sampling_steps_ahead": 2, "max_staleness": 8})
+        w.log_metrics({
+            "timing_s/rollout": 50.0, "timing_s/train": 40.0, "timing_s/drift_probe": 10.0,
+            "timing_s/rollout_wall": 200.0, "timing_s/step": 100.0,
+            "async/completed_backlog": 8.0, "async/in_flight_groups": 4.0,
+        }, step=1)
+        w.log_metrics({
+            "timing_s/buffer_wait": 5.0, "timing_s/rollout": 5.0, "timing_s/train": 45.0,
+            "timing_s/publish": 30.0, "timing_s/save": 20.0, "timing_s/rollout_wall": 350.0,
+            "timing_s/step": 100.0, "async/completed_backlog": 10.0, "async/in_flight_groups": 6.0,
+        }, step=2)
+
+    snap = build_snapshot(RunStore(tmp_path).records("async-timing"))
+    ov = snap["overview"]
+    assert ov["is_async"] is True
+    assert [p["key"] for p in ov["panels"]] == list(views.PANELS) + list(views.ASYNC_PANELS)
+    tp = panel(ov, "timing")
+    assert [s["key"] for s in tp["series"]] == ["buffer_wait", "train", "save", "publish", "probe"]
+    assert line(ov, "timing", "buffer_wait")["points"] == [[1, 50.0], [2, 5.0]]  # no double count!
+    assert line(ov, "timing", "probe")["points"] == [[1, 10.0]]
+    assert "Trainer wall-clock" in (tp["note"] or "")
+    assert any("slot dispatch\u2192done" in tip["label"] for tip in tp["tips"])
+    # Step details keep rollout_wall in extra (not phases).
+    assert snap["steps"][1]["phases"]["buffer_wait"] == 5.0
+    assert snap["steps"][1]["extra"]["timing_s/rollout_wall"] == 350.0
+    # KPI card has Wait ratio (5/100 = 5%) and Backlog (10/4 = 2.5 steps).
+    st_card = card(ov, "step_time")
+    subs_by_label = {sub["label"]: sub for sub in st_card["subs"]}
+    assert subs_by_label["Wait ratio"]["value"] == pytest.approx(0.05) and subs_by_label["Wait ratio"]["unit"] == "pct"
+    assert subs_by_label["Backlog"]["value"] == pytest.approx(2.5)
+    assert "Wait ratio 5.0%" in st_card["note"] and "Backlog 2.5 steps" in st_card["note"]
+    # Backlog panel cap reference line = (2 + 1) * 4 = 12.
+    bl = panel(ov, "async_backlog")
+    assert bl["refs"] == [{"axis": "left", "value": 12.0, "label": "cap 12 (2+1)\u00d74", "level": "warn"}]
+
+
+def test_historical_async_derivation_accuracy_cache_hit_and_5_swimlane_timeline(tmp_path, monkeypatch):
+    views.clear_async_cache()
+    run_dir = tmp_path / "hist-async"
+    with RunWriter(run_dir) as w:
+        w.write_run(mode="async", config={
+            "groups_per_step": 2, "sampling_steps_ahead": 2, "max_staleness": 6,
+        })
+        w.log_metrics({
+            "critic/rewards/mean": 0.4, "timing_s/rollout": 20.0, "timing_s/train": 10.0,
+            "timing_s/rollout_wall": 25.0, "timing_s/step": 30.0,
+            "async/completed_backlog": 1.0, "async/in_flight_groups": 3.0,
+            "async/trainer_version": 1, "async/staleness_mean": 0.0, "async/staleness_max": 0.0,
+        }, step=1)
+        w.log_metrics({
+            "critic/rewards/mean": 0.6, "timing_s/rollout": 0.01, "timing_s/train": 10.0,
+            "timing_s/publish": 5.0, "timing_s/drift_probe": 2.0,
+            "timing_s/rollout_wall": 60.0, "timing_s/step": 17.01,
+            "async/completed_backlog": 2.0, "async/in_flight_groups": 2.0,
+            "async/trainer_version": 2, "async/staleness_mean": 1.0, "async/staleness_max": 1.0,
+        }, step=2)
+        # Step 1 consumes g1, g2 (v0); Step 2 consumes g3, g4 (v0, consumed at v_con=1 -> staleness 1).
+        for rid, gid, step, ver in (
+            ("g1/r000", "g1", 1, 0), ("g1/r001", "g1", 1, 0),
+            ("g2/r000", "g2", 1, 0), ("g2/r001", "g2", 1, 0),
+            ("g3/r000", "g3", 2, 0), ("g3/r001", "g3", 2, 0),
+            ("g4/r000", "g4", 2, 0), ("g4/r001", "g4", 2, 0),
+        ):
+            w.log_rollout({
+                "step": step, "rollout_id": rid, "group_id": gid, "task_id": f"task-{gid}",
+                "reward": 1.0, "outcome": {"status": "verdict"},
+                "min_policy_version": ver, "max_policy_version": ver, "latency_s": 8.0,
+            })
+
+    # Write events.jsonl: overlapping rollout spans on tid=0, trainer/publish/probe spans, and unconsumed g5.
+    ev_path = run_dir / "events.jsonl"
+    append(ev_path,
+           {"name": "step 1", "cat": "step", "ph": "X", "pid": 1, "tid": 0, "ts": 0, "dur": 30_000_000,
+            "args": {"step": 1}},
+           {"name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": 0, "ts": 0, "dur": 10_000_000,
+            "args": {"rollout_id": "g1/r000", "slot": 1, "policy_version": 99}},  # dispatch version 99 != true v0!
+           {"name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": 0, "ts": 1_000_000, "dur": 11_000_000,
+            "args": {"rollout_id": "g1/r001", "slot": 1, "policy_version": 99}},
+           {"name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": 0, "ts": 2_000_000, "dur": 18_000_000,
+            "args": {"rollout_id": "g2/r000", "slot": 2, "policy_version": 0}},
+           {"name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": 0, "ts": 2_000_000, "dur": 15_000_000,
+            "args": {"rollout_id": "g2/r001", "slot": 2, "policy_version": 0}},
+           {"name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": 0, "ts": 5_000_000, "dur": 15_000_000,
+            "args": {"rollout_id": "g3/r000", "slot": 3, "policy_version": 0}},
+           {"name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": 0, "ts": 6_000_000, "dur": 14_000_000,
+            "args": {"rollout_id": "g3/r001", "slot": 3, "policy_version": 0}},
+           {"name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": 0, "ts": 8_000_000, "dur": 17_000_000,
+            "args": {"rollout_id": "g4/r000", "slot": 4, "policy_version": 0}},
+           {"name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": 0, "ts": 8_000_000, "dur": 18_000_000,
+            "args": {"rollout_id": "g4/r001", "slot": 4, "policy_version": 0}},
+           # Unconsumed group g5 (no rollouts.jsonl row -> falls back to span dispatch version & open wait bar).
+           {"name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": 0, "ts": 31_000_000, "dur": 10_000_000,
+            "args": {"rollout_id": "g5/r000", "slot": 5, "policy_version": 2}},
+           {"name": "forward_backward", "cat": "trainer", "ph": "X", "pid": 3, "tid": 0, "ts": 20_000_000,
+            "dur": 8_000_000, "args": {"step": 1}},
+           {"name": "optim_step", "cat": "trainer", "ph": "X", "pid": 3, "tid": 0, "ts": 28_000_000,
+            "dur": 2_000_000, "args": {"step": 1}},
+           {"name": "step 2", "cat": "step", "ph": "X", "pid": 1, "tid": 0, "ts": 30_000_000,
+            "dur": 17_010_000, "args": {"step": 2}},
+           {"name": "forward_backward", "cat": "trainer", "ph": "X", "pid": 3, "tid": 0, "ts": 30_010_000,
+            "dur": 8_000_000, "args": {"step": 2}},
+           {"name": "optim_step", "cat": "trainer", "ph": "X", "pid": 3, "tid": 0, "ts": 38_010_000,
+            "dur": 2_000_000, "args": {"step": 2}},
+           {"name": "drift_probe", "cat": "trainer", "ph": "X", "pid": 3, "tid": 0, "ts": 40_010_000,
+            "dur": 2_000_000, "args": {"step": 2}},
+           {"name": "publish v2", "cat": "publish", "ph": "X", "pid": 4, "tid": 0, "ts": 42_010_000,
+            "dur": 5_000_000, "args": {"step": 2, "policy_version": 2}})
+
+    calls = 0
+    real_compute = views._compute_async_data
+
+    def spy_compute(*args, **kwargs):
+        nonlocal calls
+        calls += 1
+        return real_compute(*args, **kwargs)
+
+    monkeypatch.setattr(views, "_compute_async_data", spy_compute)
+    store = RunStore(tmp_path)
+    rec = store.records("hist-async")
+    snap1 = build_snapshot(rec)
+    assert calls == 1
+    # Second call with unchanged file stats MUST hit the derivation cache.
+    snap2 = build_snapshot(store.records("hist-async"))
+    assert calls == 1 and snap2["async_timeline"] == snap1["async_timeline"]
+
+    # Check derived latency panel (dispatch_wait marked est. because no slot_dispatch instants).
+    ov = snap1["overview"]
+    lat = panel(ov, "async_latency")
+    assert "est." in (lat["note"] or "")
+    dw_line = line(ov, "async_latency", "dispatch_wait_max")
+    assert "(est.)" in dw_line["label"]
+    # Step 2: g3 gen=[5,20] (15s), wait=[20,30.01] (10.01s); g4 gen=[8,26] (18s), wait=[26,30.01] (4.01s).
+    assert dict(line(ov, "async_latency", "group_gen_max")["points"])[2] == pytest.approx(18.0, abs=0.01)
+    assert dict(line(ov, "async_latency", "buffer_wait_max")["points"])[2] == pytest.approx(10.01, abs=0.01)
+
+    # Check derived 3-part staleness breakdown + staleness_max overlay + max_staleness ref line.
+    st = panel(ov, "async_staleness")
+    assert st["kind"] == "stack" and [item["key"] for item in st["extraLines"]] == ["staleness_max"]
+    assert st["refs"] == [{"axis": "left", "value": 6.0, "label": "max_staleness 6", "level": "error"}]
+    # Step 2: g3 & g4 finished before step 1 optim_step ended (28+2=30s) -> entire staleness=1 is buffer queue!
+    assert dict(line(ov, "async_staleness", "staleness_queue")["points"])[2] == pytest.approx(1.0)
+    assert dict(line(ov, "async_staleness", "staleness_publish")["points"])[2] == pytest.approx(0.0)
+    assert dict(line(ov, "async_staleness", "staleness_gen")["points"])[2] == pytest.approx(0.0)
+
+    # Check 5-swimlane async_timeline payload.
+    tl = snap1["async_timeline"]
+    assert tl["worker_count"] == 8  # all 8 rollouts overlap at t=8..10s
+    assert [p["label"] for p in tl["publishes"]] == ["v2 live"]
+    assert any(p["kind"] == "buffer_wait" and p["step"] == 1 for p in tl["trainer_phases"])
+    assert any(p["kind"] == "probe" and p["name"] == "drift_probe" for p in tl["trainer_phases"])
+    # g1/r000 joined true behavior v0 (vd=False) despite span dispatch version 99; g5 falls back (vd=True).
+    r_g1 = next(s for s in tl["rollout_spans"] if s["rid"] == "g1/r000")
+    r_g5 = next(s for s in tl["rollout_spans"] if s["rid"] == "g5/r000")
+    assert (r_g1["v"], r_g1["vd"]) == (0, False)
+    assert (r_g5["v"], r_g5["vd"]) == (2, True)
+    # Group g5 is open-ended; Step 2 lifecycle window spans [5s (g3 start), 47.01s (step 2 end)] with 4 rollouts.
+    g5 = next(g for g in tl["groups"] if g["gid"] == "g5")
+    assert g5["open"] is True and g5["step"] is None
+    w2 = tl["step_windows"]["2"]
+    assert w2["lifecycle"] == [5_000_000, 47_010_000] and w2["rollout_count"] == 4
+    assert tl["backlog"]["cap"] == 6.0 and len(tl["backlog"]["points"]) >= 4
+
+    # Appending slot_dispatch instants for both steps busts the file-stat cache and switches dispatch_wait to exact.
+    append(ev_path,
+           {"name": "slot_dispatch", "cat": "async", "ph": "i", "s": "g", "pid": 0, "tid": 0,
+            "ts": 0, "args": {"group_id": "g1"}},
+           {"name": "slot_dispatch", "cat": "async", "ph": "i", "s": "g", "pid": 0, "tid": 0,
+            "ts": 1_000_000, "args": {"group_id": "g3"}})
+    snap3 = build_snapshot(store.records("hist-async"))
+    assert calls == 2
+    lat3 = panel(snap3["overview"], "async_latency")
+    assert "est." not in (lat3["note"] or "")
+    assert "(est.)" not in line(snap3["overview"], "async_latency", "dispatch_wait_max")["label"]
+    # P2-4: cache is keyed by run_id -> 1 entry per run_id, never accumulating superseded snapshots.
+    assert len(views._ASYNC_DERIVE_CACHE) == 1 and "hist-async" in views._ASYNC_DERIVE_CACHE
+
+
+def test_p2_review_fixes_live_generating_group_probe_metric_key_and_resampled_slot_dispatch(tmp_path):
+    """Regressions for P2-3 (live-edge partial group stays generating/running, not ready/waiting),
+    P2-8 (probe series metric key is always a real logged key, never unlogged timing_s/probe),
+    and cross-part slot_dispatch lookup for resampled groups via slot-N."""
+    views.clear_async_cache()
+    run_dir = tmp_path / "live-edge-async"
+    with RunWriter(run_dir) as w:
+        w.write_run(mode="async", config={"groups_per_step": 1, "group_size": 4})
+        w.log_metrics({
+            "timing_s/buffer_wait": 1.0, "timing_s/train": 5.0,
+            "timing_s/mismatch_probe": 1.5, "timing_s/drift_probe": 2.5,
+            "timing_s/rollout_wall": 30.0, "timing_s/step": 10.0,
+            "async/completed_backlog": 0.0, "async/in_flight_groups": 1.0,
+            "async/trainer_version": 1, "async/staleness_mean": 0.0, "async/staleness_max": 0.0,
+        }, step=1)
+        # Resampled group math-slot00001-r1 (slot_dispatch was emitted for -r0 with slot=1!).
+        for r_idx in range(4):
+            w.log_rollout({
+                "step": 1, "rollout_id": f"math-slot00001-r1/r{r_idx:03d}",
+                "group_id": "math-slot00001-r1", "task_id": "t1",
+                "reward": 1.0 if r_idx % 2 == 0 else 0.0, "outcome": {"status": "verdict"},
+                "min_policy_version": 0, "max_policy_version": 0,
+            })
+
+    ev_path = run_dir / "events.jsonl"
+    append(
+        ev_path,
+        # slot_dispatch carries -r0 group_id AND slot=1; resampled group -r1 must resolve via slot-1!
+        {"name": "slot_dispatch", "cat": "async", "ph": "i", "s": "g", "pid": 0, "tid": 0, "ts": 1_000_000,
+         "args": {"group_id": "math-slot00001-r0", "slot": 1}},
+        {"name": "step 1", "cat": "step", "ph": "X", "pid": 1, "tid": 0, "ts": 0, "dur": 10_000_000,
+         "args": {"step": 1}},
+        {"name": "forward_backward", "cat": "trainer", "ph": "X", "pid": 3, "tid": 0, "ts": 5_000_000,
+         "dur": 4_000_000, "args": {"step": 1}},
+        {"name": "optim_step", "cat": "trainer", "ph": "X", "pid": 3, "tid": 0, "ts": 9_000_000,
+         "dur": 1_000_000, "args": {"step": 1}},
+        *[
+            {"name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": r_idx,
+             "ts": 3_000_000, "dur": 1_500_000,
+             "args": {"rollout_id": f"math-slot00001-r1/r{r_idx:03d}", "slot": 1, "policy_version": 0}}
+            for r_idx in range(4)
+        ],
+        # Live-edge partial group slot=2: only 2 of group_size=4 rollouts finished, no group_ready, unconsumed.
+        {"name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": 0, "ts": 6_000_000, "dur": 1_000_000,
+         "args": {"rollout_id": "math-slot00002-r0/r000", "slot": 2, "policy_version": 0}},
+        {"name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": 1, "ts": 6_200_000, "dur": 1_200_000,
+         "args": {"rollout_id": "math-slot00002-r0/r001", "slot": 2, "policy_version": 0}},
+    )
+
+    store = RunStore(tmp_path)
+    snap = build_snapshot(store.records("live-edge-async"))
+    ov = snap["overview"]
+
+    # P2-8: probe series uses a real logged metric key (never unlogged timing_s/probe).
+    probe_line = line(ov, "timing", "probe")
+    assert probe_line["points"] == [[1, 4.0]]
+    assert probe_line["metric"] in snap["metrics"]["series"] and probe_line["metric"] != "timing_s/probe"
+
+    # Cross-part note: resampled group math-slot00001-r1 resolved slot_dispatch via slot-1 (exact 2.0s, not est.).
+    lat = panel(ov, "async_latency")
+    assert "est." not in (lat["note"] or "")
+    assert dict(line(ov, "async_latency", "dispatch_wait_max")["points"])[1] == pytest.approx(2.0)
+
+    # P2-3: live-edge partial group stays generating=True, solid open gen bar, counted in running (NOT ready!).
+    tl = snap["async_timeline"]
+    g2 = next(g for g in tl["groups"] if g["gid"] == "math-slot00002-r0")
+    assert g2["generating"] is True and g2["open"] is True and g2["gen_t1"] == g2["wait_t1"] == tl["t1"]
+    last_ts, last_ready, last_running = tl["backlog"]["points"][-1]
+    assert last_ready == 0 and last_running == 1 and last_ts >= 6_000_000
+

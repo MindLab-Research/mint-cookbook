@@ -11,7 +11,7 @@ import re
 import pytest
 
 from mint_cookbook.obs.run import RunWriter, local_host_id
-from mint_cookbook.obs.trace import TraceRecorder, chrome_trace
+from mint_cookbook.obs.trace import TraceRecorder
 from mint_cookbook.obs.viewer import export as export_module
 from mint_cookbook.obs.viewer import views as views_module
 from mint_cookbook.obs.viewer.export import (
@@ -75,8 +75,12 @@ def test_the_bundle_holds_the_api_answers_keyed_by_route_and_run(demo_root):
     for route in ("snapshot", "rollouts", "rollout", "audit", "trace", "csv", "limits"):
         assert sorted(bundle[route]) == ["demo-async-rl", "demo-sync-rl"], route
     params = {"run": "demo-sync-rl"}
-    for route in ("rollouts", "trace", "csv"):
+    for route in ("trace", "csv"):
         assert bundle[route]["demo-sync-rl"] == api(store, route, params)
+    assert bundle["rollouts"]["demo-sync-rl"] == api(store, "rollouts", {**params, "include_audit": "1"})
+    assert {run["id"]: run["rollouts"] for run in bundle["runs"]["runs"]} == {
+        "demo-async-rl": 192, "demo-sync-rl": 192,
+    }
     snapshot = dict(bundle["snapshot"]["demo-sync-rl"])
     live = dict(api(store, "snapshot", params))
     assert snapshot.pop("generated_at") <= live.pop("generated_at") and snapshot == live
@@ -94,7 +98,8 @@ def test_the_bundle_keeps_the_most_recent_rows_within_its_limits(demo_root):
     assert [run["id"] for run in bundle["runs"]["runs"]] == ["demo-async-rl"]
     assert sorted(bundle["rollout"]["demo-async-rl"], key=int) == [str(i) for i in range(168, 192)]
     audits = bundle["audit"]["demo-async-rl"]
-    assert 0 < len(audits) <= 3 and set(audits) <= set(bundle["rollout"]["demo-async-rl"])
+    all_audited = {str(row["i"]) for row in bundle["rollouts"]["demo-async-rl"]["rollouts"] if row["audit"]}
+    assert 0 < len(audits) <= 3 and set(audits) <= all_audited
     limits = bundle["limits"]["demo-async-rl"]
     assert (limits["rollouts"], limits["rollouts_bundled"]) == (192, 24)
     assert limits["audited"] > limits["audited_bundled"] == len(audits)
@@ -249,6 +254,7 @@ def test_a_hostile_or_half_written_run_is_drawn_as_text_by_the_report(tmp_path):
 # ===== The Overview, as the report draws it =====
 
 PANELS = ("learning", "length", "signal", "drift", "eval_breakdown", "timing")
+ASYNC_PANELS = ("async_latency", "async_backlog", "async_staleness")
 PANEL = re.compile(r'<section class="panel">(.*?)</section>', re.DOTALL)
 BROKEN_NUMBER = re.compile(r"NaN|undefined|Infinity|\[object")
 
@@ -285,9 +291,11 @@ def test_the_report_draws_the_overview_six_cards_six_panels_and_a_collapsed_expl
     assert drawing_problems(drawn) == []
     assert [state for state, parts in drawn["out"].items()
             if any(BROKEN_NUMBER.search(text) for text in (parts["page"], *parts["tips"]))] == []
-    # The first screen.
+    # The first screen: async run has 6 base + 3 async panels (9 total), sync run keeps exact 6 panels.
     page = drawn["out"][plain]["page"]
-    assert list(panels_of(page)) == list(PANELS) and page.count("<svg ") == 6 + page.count('class="dash"')
+    expected_async = list(PANELS) + list(ASYNC_PANELS)
+    assert list(panels_of(page)) == expected_async
+    assert page.count("<svg ") == len(expected_async) + page.count('class="dash"')
     assert len(re.findall(r'<div class="card[ "]', page)) == 6 and page.count('class="pempty"') == 0
     for label in ("Train Reward", "Eval Score", "Resp Len / Clip", "Signal Groups", "KL / Mismatch / ESS",
                   "Step Wall Time"):
@@ -525,7 +533,7 @@ def test_an_overlaid_run_without_a_smoothed_line_is_drawn_raw_and_the_crosshair_
         mine = len(re.findall(r'<path class="pline c[0-9]', boxes[key]))
         assert len(re.findall(r'<path class="pline cmp', boxes[key])) == mine > 0, key  # every line has its twin
     assert any('class="cross"' in tip for tip in drawn["out"][state]["tips"])  # it was there while hovering
-    assert drawn["out"][state]["left"] == [""] * 6  # and it is gone once the pointer has left the page
+    assert drawn["out"][state]["left"] == [""] * 9  # all 9 panels cleared once the pointer has left the page
 
 
 def test_stale_run_badge_and_tooltip_render_cleanly_in_the_report(tmp_path):
@@ -662,6 +670,68 @@ def test_y_scale_handles_zero_crossings_near_constants_seconds_units_and_tiny_ti
     assert len(tiny_ticks) >= 3 and len(set(tiny_ticks)) == len(tiny_ticks), tiny_ticks
 
 
+def test_export_html_bundles_early_step_spikes_beyond_audit_limit_and_drills_offline(tmp_path):
+    """P1-3: With > AUDIT_LIMIT (80) audited rollouts across 30 steps and the worst spike in early Step 3,
+    ``export_html`` bundles per-step worst spikes union global top spikes union recent audits, preserves
+    strict SHA-256 CSP, labels unbundled entries ``(not in export)``, and drills offline into Step 3's spike."""
+    runs = tmp_path / "runs"
+    with RunWriter(runs / "early-spike") as writer:
+        writer.write_run(mode="sync", model="demo/model", config={"total_steps": 30})
+        for step in range(1, 31):
+            is_bad_step = step == 3
+            writer.log_metrics({
+                "critic/rewards/mean": 0.4 + 0.01 * step,
+                "rollout_corr/k3_kl": 0.08 if is_bad_step else 0.002,
+                "train_infer_mismatch/k3_kl": 0.08 if is_bad_step else 0.002,
+                "train_infer_mismatch/max_abs_logp_diff": 13.63628 if is_bad_step else 0.05,
+                "rollout_corr/rollout_is_eff_sample_size": 0.9,
+                "timing_s/train": 1.0, "timing_s/step": 4.0,
+            }, step=step)
+            for slot in range(5):  # 150 audited rollouts (> AUDIT_LIMIT = 80)
+                rid = f"s{step:02d}-r{slot}"
+                writer.log_rollout({
+                    "step": step, "group_id": f"g@{step}", "task_id": f"t{step}", "rollout_id": rid,
+                    "reward": float(slot % 2), "outcome": {"status": "verdict"},
+                    "segments": [{"index": 0, "turns": []}],
+                })
+                delta = -13.63628 if (step == 3 and slot == 2) else (-0.02 - 0.005 * slot)
+                writer.log_token_audit({
+                    "step": step, "rollout_id": rid, "segment_index": 0, "num_segments": 1,
+                    "token_ids": [10, 11, 12, 13], "token_texts": ["prompt", "ans", ".", "end"],
+                    "action_mask": [0, 1, 1, 1], "weights": [None, 1.0, 1.0, 1.0],
+                    "behavior_logprobs": [None, -0.5, -1.81487, -0.2],
+                    "trainer_logprobs": [None, -0.51, -1.81487 + delta, -0.21],
+                    "ratios": [None, 0.99, 0.000001 if abs(delta) > 10 else 0.98, 0.99],
+                    "mis_masked": [None, False, abs(delta) > 10, False],
+                })
+
+    raw = export_html(RunStore(runs), tmp_path / "early-spike.html").read_bytes()
+    html = raw.decode("utf-8")
+    policy = POLICY.findall(html)
+    assert len(policy) == 1 and "sha256-" in policy[0]
+    assert "'unsafe-inline'" not in policy[0].split("script-src")[1].split(";")[0]
+    script, bundle = cut(raw)
+    rollouts = bundle["rollouts"]["early-spike"]["rollouts"]
+    worst_row = next(r for r in rollouts if r["rollout_id"] == "s03-r2")
+    bundled_audits = bundle["audit"]["early-spike"]
+    assert len(bundled_audits) == AUDIT_LIMIT
+    assert str(worst_row["i"]) in bundled_audits
+    assert bundled_audits[str(worst_row["i"])]["segments"][0]["stats"]["top_abs_pos"] == 2
+    assert bundle["limits"]["early-spike"]["audited"] == 150
+    assert bundle["limits"]["early-spike"]["audited_bundled"] == AUDIT_LIMIT
+
+    # Offline Token Audit on Step 3 opens s03-r2 cleanly and marks unbundled rollouts `(not in export)`.
+    step3_audit = "#tab=audit&run=early-spike&step=3&mode=drift"
+    drawn = render_states(script, bundle, [step3_audit, "#tab=overview&run=early-spike"], tmp_path / "node")
+    if drawn is None:
+        return
+    assert drawing_problems(drawn) == []
+    audit_page = drawn["out"][step3_audit]["page"]
+    assert "not included in this export" not in audit_page
+    assert "s03-r2" in audit_page and "(not in export)" in audit_page
+    assert "tk-focus" in audit_page and "Selected Token" in audit_page and "-13.636" in audit_page
+
+
 def test_render_html_refuses_assets_it_cannot_inline(monkeypatch):
     real = export_module.static_text
     monkeypatch.setattr(export_module, "static_text",
@@ -681,15 +751,19 @@ def test_the_perfetto_file_is_the_run_timeline_as_a_chrome_trace(demo_root, tmp_
     store = RunStore(demo_root)
     out = export_perfetto(store, tmp_path / "deep" / "run.trace.json", "demo-async-rl")
     trace = json.loads(out.read_text(encoding="utf-8"))
-    assert trace == json.loads(json.dumps(chrome_trace(store.records("demo-async-rl").events)))
+    assert trace == json.loads(json.dumps(api(store, "trace", {"run": "demo-async-rl", "download": "1"})))
     assert trace["displayTimeUnit"] == "ms"
     events = trace["traceEvents"]
     metadata = [event for event in events if event["ph"] == "M"]
     spans = [event for event in events if event["ph"] == "X"]
     assert events[:len(metadata)] == metadata and len(spans) == len(store.records("demo-async-rl").events)
     assert all(span["dur"] > 0 and span["ts"] >= 0 for span in spans)
-    assert {event["args"]["name"] for event in metadata if event["name"] == "process_name"} == {
+    assert {event["args"]["name"] for event in metadata if event["name"] == "process_name"} >= {
         "step", "rollout", "trainer", "publish", "eval", "checkpoint"}
+    # Sync run Perfetto export emits zero derived "C" buffer events (P2-1).
+    sync_out = export_perfetto(store, tmp_path / "deep" / "sync.trace.json", "demo-sync-rl")
+    sync_trace = json.loads(sync_out.read_text(encoding="utf-8"))
+    assert [e for e in sync_trace["traceEvents"] if e.get("ph") == "C"] == []
     with pytest.raises(UnknownRunError):
         export_perfetto(store, tmp_path / "x.trace.json", "nope")
     assert not (tmp_path / "x.trace.json").exists()
@@ -720,3 +794,304 @@ def test_exports_never_write_into_the_runs_directory(demo_root, tmp_path):
     export_html(store, tmp_path / "ok.html")
     export_perfetto(store, tmp_path / "ok.trace.json", "demo-sync-rl")
     assert tree_state(demo_root) == before and not (demo_root / "new").exists()
+
+
+def test_offline_export_chart_zoom_and_overlay_expand_preserve_csp_and_work_offline(demo_root, tmp_path):
+    """Offline single-file report preserves strict SHA-256 CSP, renders zoom triggers on all 6 panels,
+    mini-charts and Timeline Gantt, and supports offline click-to-zoom and Overlay +N expansion."""
+    raw = export_html(RunStore(demo_root), tmp_path / "zoom-report.html").read_bytes()
+    html = raw.decode("utf-8")
+    policy = POLICY.findall(html)
+    assert len(policy) == 1
+    bodies = INLINE_SCRIPT.findall(raw)
+    assert len(bodies) == 1
+    digest = base64.b64encode(hashlib.sha256(bodies[0]).digest()).decode("ascii")
+    assert f"script-src 'sha256-{digest}'" in policy[0]
+    assert "'unsafe-inline'" not in policy[0].split("script-src")[1].split(";")[0]
+
+    script, bundle = cut(raw)
+    run, sync_run = "demo-async-rl", "demo-sync-rl"
+    plain, sync_plain, drawer, timeline, ema_heavy = (
+        f"#tab=overview&run={run}",
+        f"#tab=overview&run={sync_run}",
+        f"#tab=overview&run={run}&explorer=1",
+        f"#tab=timeline&run={run}&step=3",
+        f"#tab=overview&run={run}&explorer=1&ema=1&emaw=0.90",
+    )
+    drawn = render_states(
+        script,
+        bundle,
+        [plain, sync_plain, drawer, timeline, ema_heavy],
+        tmp_path / "node-zoom-export",
+        clicks=[(plain, "zoom"), (timeline, "zoom")],
+    )
+    if drawn is None:
+        return
+    assert drawing_problems(drawn) == []
+    ov_page = drawn["out"][plain]["page"]
+    assert ov_page.count('data-act="zoom" data-zkind="panel"') == 9
+    assert ov_page.count('data-zoomable="1"') == 8  # drift keeps data-drill="audit"
+    assert 'data-role="ema-smooth"' in ov_page and 'class="ema-val"' in ov_page
+    sync_page = drawn["out"][sync_plain]["page"]
+    assert sync_page.count('data-act="zoom" data-zkind="panel"') == 6
+    assert sync_page.count('data-zoomable="1"') == 5
+    ema_page = drawn["out"][ema_heavy]["page"]
+    assert 'value="0.90"' in ema_page and ">0.90</span>" in ema_page and "line faint" in ema_page
+    assert drawn["out"][drawer]["page"].count('data-act="zoom" data-zkind="chart"') > 90
+    assert 'data-act="zoom" data-zkind="gantt"' in drawn["out"][timeline]["page"]
+
+    # Also verify >6 runs in an offline export renders clickable +N more toggle cleanly under CSP.
+    runs = tmp_path / "many-runs"
+    for i in range(9):
+        with RunWriter(runs / f"exp-{i:02d}") as w:
+            w.log_metrics({"critic/rewards/mean": 0.1 * (i + 1), "timing_s/train": 1.0}, step=1)
+    many_raw = export_html(RunStore(runs), tmp_path / "many.html").read_bytes()
+    assert POLICY.findall(many_raw.decode("utf-8")) == policy  # script CSP hash is invariant
+    many_script, many_bundle = cut(many_raw)
+    many_state = "#tab=overview&run=exp-08"
+    many_drawn = render_states(many_script, many_bundle, [many_state], tmp_path / "node-many",
+                               clicks=[(many_state, "toggle-cmpset")])
+    assert drawing_problems(many_drawn) == []
+    assert 'data-act="toggle-cmpset" aria-expanded="false">+2 more</button>' in many_drawn["out"][many_state]["page"]
+    assert ('data-act="toggle-cmpset" aria-expanded="true">Show less</button>'
+            in many_drawn["out"][f"{many_state} click toggle-cmpset 0"]["page"])
+
+
+def test_async_5_swimlane_timeline_compact_workers_and_late_step_rendering_in_report(tmp_path):
+    """Offline report + Node rendering test for:
+    - Async Overview 9 panels (including async_staleness stack + staleness_max overlay + max_staleness ref line)
+    - Async 5-swimlane Timeline with >24 packed workers defaulting to compact concurrency + density band
+      and clickable 'Expand all 28 workers' toggle
+    - Step N Consumed lifecycle window covering Step N's consumed rollouts (not 0-overlap!)
+    - Late-step (>3000 spans) Timeline rendering cleanly without blind head truncation."""
+    runs = tmp_path / "runs"
+    async_dir = runs / "wide-async"
+    with RunWriter(async_dir) as w:
+        w.write_run(mode="async", config={
+            "groups_per_step": 4, "sampling_steps_ahead": 2, "max_staleness": 8,
+        })
+        w.log_eval({"pass_at_1": 0.4}, step=0)
+        for step in (1, 2):
+            w.log_metrics({
+                "critic/rewards/mean": 0.4 + 0.1 * step,
+                "val/pass_at_1": 0.4 + 0.1 * step,
+                "response_length/mean": 200.0,
+                "rollout_corr/k3_kl": 0.005,
+                "timing_s/buffer_wait": 10.0 if step == 1 else 0.01,
+                "timing_s/train": 15.0, "timing_s/publish": 5.0, "timing_s/rollout_wall": 45.0,
+                "timing_s/step": 30.0 if step == 1 else 20.01,
+                "async/completed_backlog": 6.0, "async/in_flight_groups": 7.0,
+                "async/trainer_version": step, "async/staleness_mean": float(step - 1),
+                "async/staleness_max": float(step),
+            }, step=step)
+        # 7 groups x 4 rollouts = 28 concurrent overlapping rollouts (> 24 compact threshold).
+        for g_idx in range(7):
+            step_v = 1 if g_idx < 4 else 2
+            gid = f"math-slot{g_idx:05d}-r0"
+            for r_idx in range(4):
+                w.log_rollout({
+                    "step": step_v, "rollout_id": f"{gid}/r{r_idx:03d}", "group_id": gid,
+                    "task_id": f"t-{g_idx}", "reward": 1.0 if r_idx % 2 == 0 else 0.0,
+                    "outcome": {"status": "verdict"}, "min_policy_version": 0, "max_policy_version": 0,
+                })
+
+    ev_rows = [
+        {"name": "step 1", "cat": "step", "ph": "X", "pid": 1, "tid": 0, "ts": 0, "dur": 30_000_000,
+         "args": {"step": 1}},
+        {"name": "forward_backward", "cat": "trainer", "ph": "X", "pid": 3, "tid": 0, "ts": 10_000_000,
+         "dur": 12_000_000, "args": {"step": 1}},
+        {"name": "optim_step", "cat": "trainer", "ph": "X", "pid": 3, "tid": 0, "ts": 22_000_000,
+         "dur": 3_000_000, "args": {"step": 1}},
+        {"name": "publish v1", "cat": "publish", "ph": "X", "pid": 4, "tid": 0, "ts": 25_000_000,
+         "dur": 5_000_000, "args": {"step": 1, "policy_version": 1}},
+        {"name": "step 2", "cat": "step", "ph": "X", "pid": 1, "tid": 0, "ts": 50_000_000,
+         "dur": 20_000_000, "args": {"step": 2}},
+        {"name": "forward_backward", "cat": "trainer", "ph": "X", "pid": 3, "tid": 0, "ts": 50_010_000,
+         "dur": 12_000_000, "args": {"step": 2}},
+        {"name": "optim_step", "cat": "trainer", "ph": "X", "pid": 3, "tid": 0, "ts": 62_010_000,
+         "dur": 3_000_000, "args": {"step": 2}},
+        {"name": "publish v2", "cat": "publish", "ph": "X", "pid": 4, "tid": 0, "ts": 65_010_000,
+         "dur": 4_990_000, "args": {"step": 2, "policy_version": 2}},
+    ]
+    for g_idx in range(7):
+        gid = f"math-slot{g_idx:05d}-r0"
+        for r_idx in range(4):
+            # All 28 rollouts overlap at t=1..9s (well before step 2's wall-clock [50s, 70s]!).
+            ev_rows.append({
+                "name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": r_idx,
+                "ts": 500_000 + g_idx * 100_000, "dur": 9_000_000,
+                "args": {"rollout_id": f"{gid}/r{r_idx:03d}", "slot": g_idx, "policy_version": 0},
+            })
+    (async_dir / "events.jsonl").write_text("\n".join(json.dumps(r) for r in ev_rows) + "\n", encoding="utf-8")
+
+    # Sync run with 65 steps x 50 rollout spans = 3250 rollout spans (> GANTT_LIMIT = 3000) to verify Step 65 renders!
+    many_dir = runs / "late-step"
+    with RunWriter(many_dir) as w:
+        w.write_run(mode="sync")
+        many_ev = []
+        for s in range(1, 66):
+            w.log_metrics({"timing_s/rollout": 1.0, "timing_s/train": 1.0, "timing_s/step": 2.0}, step=s)
+            base = (s - 1) * 2_000_000
+            many_ev.append({"name": f"step {s}", "cat": "step", "ph": "X", "pid": 1, "tid": 0,
+                            "ts": base, "dur": 2_000_000, "args": {"step": s}})
+            for k in range(50):
+                many_ev.append({"name": f"r-{s}-{k}", "cat": "rollout", "ph": "X", "pid": 2, "tid": k % 4,
+                                "ts": base + k * 10_000, "dur": 5_000, "args": {"step": s}})
+        (many_dir / "events.jsonl").write_text("\n".join(json.dumps(r) for r in many_ev) + "\n", encoding="utf-8")
+
+    raw = export_html(RunStore(runs), tmp_path / "async-timeline.html").read_bytes()
+    script, bundle = cut(raw)
+    ov_st = "#tab=overview&run=wide-async"
+    tl_st = "#tab=timeline&run=wide-async&step=2"
+    late_st = "#tab=timeline&run=late-step&step=65"
+    drawn = render_states(
+        script, bundle, [ov_st, tl_st, late_st], tmp_path / "node-async-tl",
+        clicks=[(tl_st, "toggle-workers"), (tl_st, "agantt"), (tl_st, "zoom")],
+    )
+    if drawn is None:
+        return
+    assert drawing_problems(drawn) == []
+
+    # 1. Overview async panels (including async_staleness stack + overlay line + ref line).
+    ov_page = drawn["out"][ov_st]["page"]
+    ov_panels = panels_of(ov_page)
+    assert list(ov_panels) == list(PANELS) + list(ASYNC_PANELS)
+    assert "pfill" in ov_panels["async_staleness"] and "pline" in ov_panels["async_staleness"]
+    assert "max_staleness 8" in ov_panels["async_staleness"]
+    assert "Wait ratio" in ov_page and "Backlog" in ov_page
+
+    # 2. Async 5-swimlane Timeline on Step 2: default Consumed lifecycle window covers Step 2's 12 rollouts!
+    tl_page = drawn["out"][tl_st]["page"]
+    for lane in ("trainer", "publish", "rollout", "groups", "backlog"):
+        assert f'data-swimlane="{lane}"' in tl_page, lane
+    assert "Step 2 consumed 12 rollout(s)" in tl_page
+    assert 'data-agantt="lifecycle" aria-pressed="true"' in tl_page
+    assert "v1 live" in tl_page and "v2 live" in tl_page
+    assert "gl-gen" in tl_page and "gl-wait" in tl_page and "\u2192 S2" in tl_page
+    assert "at-bl-ready" in tl_page and "at-bl-run" in tl_page and "at-cap" in tl_page
+    # > 24 workers defaults to compact concurrency curve + density band + Expand button.
+    assert "at-density-track" in tl_page and "Expand all 28 workers" in tl_page
+    # P1-1: time-weighted compact peak never exceeds worker_count (28).
+    assert "peak 28 / 28" in tl_page
+    # P2-6: non-absolute inline swatch class .sw-bad for failed legend (never .g-bar bad).
+    assert '<i class="sw-bad"></i>failed' in tl_page and '<i class="g-bar bad"></i>failed' not in tl_page
+    expanded_page = drawn["out"][f"{tl_st} click toggle-workers 0"]["page"]
+    assert "Collapse workers" in expanded_page and "worker 0" in expanded_page and "worker 27" in expanded_page
+
+    # 3. Late-step (Step 65 out of >3250 spans) renders cleanly without 3000-event head truncation.
+    late_page = drawn["out"][late_st]["page"]
+    assert "r-65-49" in late_page and "step 65" in late_page
+
+
+def test_p1_p2_ui_regressions_time_weighted_peak_window_legend_eval_sampling_and_ema(tmp_path):
+    """Offline report + Node DOM regressions for:
+    - P1-1: sequential non-overlapping spans inside a bucket keep compact peak <= worker_count
+    - P2-3: live-edge generating group renders solid open bar with 'generating' tag and NO hatched wait bar
+    - P2-5: eval-heavy sync run (>3000 eval spans) keeps late step 65 in Whole run mode
+    - P2-7: Rollout Producer Pool version legend shows only versions in the current window
+    - EMA slider works on async Overview panels (async_latency, async_backlog, async_staleness overlay)."""
+    runs = tmp_path / "runs"
+    async_dir = runs / "async-p1"
+    with RunWriter(async_dir) as w:
+        w.write_run(mode="async", config={"groups_per_step": 1, "group_size": 28, "max_staleness": 16})
+        w.log_eval({"pass_at_1": 0.4}, step=0)
+        for s in (1, 2, 3):
+            w.log_metrics({
+                "critic/rewards/mean": 0.2 + 0.25 * (s % 2), "val/pass_at_1": 0.4 + 0.1 * s,
+                "response_length/mean": 200.0, "rollout_corr/k3_kl": 0.005,
+                "timing_s/buffer_wait": 1.0, "timing_s/train": 5.0, "timing_s/step": 6.0,
+                "async/completed_backlog": float(2 + 4 * (s % 2)), "async/in_flight_groups": 3.0,
+                "async/trainer_version": s, "async/staleness_mean": float(s),
+                "async/staleness_max": float(2 + 5 * (s % 2)),
+            }, step=s)
+        # Step 1 uses v1, Step 2 uses v2, Step 3 uses v9 (so Step 1 window only has v1, not v9!).
+        for s, ver in ((1, 1), (2, 2), (3, 9)):
+            gid = f"g{s}"
+            for r_idx in range(28):
+                w.log_rollout({
+                    "step": s, "rollout_id": f"{gid}/r{r_idx:03d}", "group_id": gid, "task_id": f"t{s}",
+                    "reward": 1.0 if r_idx % 2 == 0 else 0.0, "outcome": {"status": "verdict"},
+                    "min_policy_version": ver, "max_policy_version": ver,
+                })
+    ev_rows = []
+    # 3 non-overlapping waves of 28 concurrent rollouts:
+    # Wave 1 (v1) + Wave 2 (v2) sit inside Step 1's window [0, 10s] (56 spans, true peak 28, NO v9!).
+    # Wave 3 (v9) runs later at [12s, 14s] for Step 3 [16s, 20s].
+    wave_starts = {1: 0, 2: 3_000_000, 3: 12_000_000}
+    step_starts = {1: 6_000_000, 2: 11_000_000, 3: 16_000_000}
+    for s, ver in ((1, 1), (2, 2), (3, 9)):
+        wave_t0 = wave_starts[s]
+        st0 = step_starts[s]
+        ev_rows.append({"name": f"step {s}", "cat": "step", "ph": "X", "pid": 1, "tid": 0,
+                        "ts": st0, "dur": 4_000_000, "args": {"step": s}})
+        ev_rows.append({"name": "forward_backward", "cat": "trainer", "ph": "X", "pid": 3, "tid": 0,
+                        "ts": st0 + 500_000, "dur": 2_500_000, "args": {"step": s}})
+        ev_rows.append({"name": "optim_step", "cat": "trainer", "ph": "X", "pid": 3, "tid": 0,
+                        "ts": st0 + 3_000_000, "dur": 1_000_000, "args": {"step": s}})
+        for r_idx in range(28):
+            ev_rows.append({
+                "name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": r_idx % 16,
+                "ts": wave_t0, "dur": 2_000_000,
+                "args": {"rollout_id": f"g{s}/r{r_idx:03d}", "slot": s, "policy_version": ver},
+            })
+    # Live-edge generating group g4: only 3 of group_size=28 finished.
+    for r_idx in range(3):
+        ev_rows.append({
+            "name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": r_idx,
+            "ts": 25_000_000, "dur": 1_000_000,
+            "args": {"rollout_id": f"g4/r{r_idx:03d}", "slot": 4, "policy_version": 9},
+        })
+    (async_dir / "events.jsonl").write_text("\n".join(json.dumps(r) for r in ev_rows) + "\n", encoding="utf-8")
+
+    # Eval-heavy sync run (>3000 eval spans across 65 steps) to verify P2-5 preserves step 65 in Whole run!
+    eval_heavy = runs / "eval-heavy"
+    with RunWriter(eval_heavy) as w:
+        w.write_run(mode="sync")
+        e_rows = []
+        for s in range(1, 66):
+            w.log_metrics({"timing_s/rollout": 1.0, "timing_s/train": 1.0, "timing_s/step": 2.0}, step=s)
+            base = (s - 1) * 2_000_000
+            e_rows.append({"name": f"step {s}", "cat": "step", "ph": "X", "pid": 1, "tid": 0,
+                           "ts": base, "dur": 2_000_000, "args": {"step": s}})
+            for k in range(55):  # 65 * 55 = 3575 eval spans (> 3000 GANTT_LIMIT!)
+                e_rows.append({"name": f"ev-{s}-{k}", "cat": "eval", "ph": "X", "pid": 5, "tid": k % 4,
+                               "ts": base + k * 5_000, "dur": 4_000, "args": {"step": s}})
+        (eval_heavy / "events.jsonl").write_text("\n".join(json.dumps(r) for r in e_rows) + "\n", encoding="utf-8")
+
+    raw = export_html(RunStore(runs), tmp_path / "p1-p2-reg.html").read_bytes()
+    script, bundle = cut(raw)
+    st_ema = "#tab=overview&run=async-p1&ema=1&emaw=0.85"
+    st_tl1 = "#tab=timeline&run=async-p1&step=1"
+    st_tl3 = "#tab=timeline&run=async-p1&step=3"
+    st_eval = "#tab=timeline&run=eval-heavy&step=65"
+    drawn = render_states(
+        script, bundle, [st_ema, st_tl1, st_tl3, st_eval], tmp_path / "node-p1-p2",
+        clicks=[(st_tl3, "agantt"), (st_eval, "gantt")],
+    )
+    if drawn is None:
+        return
+    assert drawing_problems(drawn) == []
+
+    # EMA slider applies faint raw + smoothed lines to async_latency, async_backlog, AND async_staleness overlay.
+    ema_panels = panels_of(drawn["out"][st_ema]["page"])
+    for key in ("async_latency", "async_backlog", "async_staleness"):
+        assert "pline faint" in ema_panels[key], key
+
+    # P1-1, P2-6 & P2-7: Step 1 lifecycle window has peak 28 / 28 (NOT 56 / 28!), inline sw-bad swatch,
+    # and version legend contains v1 (not v9, which only runs after Step 1).
+    tl1_page = drawn["out"][st_tl1]["page"]
+    assert "peak 28 / 28" in tl1_page
+    roll_head = tl1_page.split('data-swimlane="rollout"')[1].split("at-compact-row")[0]
+    assert ">v1<" in roll_head and ">v9<" not in roll_head
+    assert 'class="sw-bad"' in roll_head and 'class="g-bar bad"' not in roll_head
+
+    # Whole run (3rd agantt button is index 2): peak STILL <= 28 / 28, v9 now appears, and live-edge g4 is generating!
+    whole_page = drawn["out"][f"{st_tl3} click agantt 2"]["page"]
+    assert "peak 28 / 28" in whole_page
+    assert ">v9<" in whole_page.split('data-swimlane="rollout"')[1].split("at-compact-row")[0]
+    assert "gl-gen stale-open open" in whole_page and ">generating<" in whole_page
+
+    # P2-5: Eval-heavy Whole run (2nd gantt button is index 1) preserves step 65!
+    eval_whole = drawn["out"][f"{st_eval} click gantt 1"]["page"]
+    assert "step 65" in eval_whole
+

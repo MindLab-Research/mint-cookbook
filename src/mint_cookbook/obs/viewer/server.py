@@ -7,7 +7,7 @@ path) and a small JSON API over ``store.RunStore``:
 | --- | --- |
 | ``/api/runs`` | the run list |
 | ``/api/snapshot?run=ID[&since=VERSION]`` | ``views.build_snapshot``, or ``{"unchanged": true}`` at the same version |
-| ``/api/rollouts?run=ID`` | the rollout index |
+| ``/api/rollouts?run=ID[&step=N&audited=1&sort=...&limit=N&include_i=N]`` | the rollout index (filter/sort/slice) |
 | ``/api/rollout?run=ID&i=N`` | one full rollout row |
 | ``/api/audit?run=ID&i=N`` | that rollout's token audit rows |
 | ``/api/trace?run=ID`` | the timeline as a Chrome Trace / Perfetto object |
@@ -36,8 +36,17 @@ from typing import Any
 from urllib.parse import parse_qs, urlsplit
 
 from ..trace import chrome_trace
-from .store import RunStore, UnknownRunError, UnsafePathError
-from .views import build_snapshot, metrics_csv, run_summary
+from .store import (
+    DEFAULT_ROLLOUT_LIMIT,
+    ROLLOUT_SORTS,
+    SNAPSHOT_STREAMS,
+    RunStore,
+    UnknownRunError,
+    UnsafePathError,
+    audit_segment_stats,
+    query_rollouts,
+)
+from .views import build_snapshot, is_async_run, metrics_csv, reconciled_buffer_counters, rows_by_step, run_summary
 
 DEFAULT_HOST, DEFAULT_PORT = "127.0.0.1", 8765
 LOOPBACK_NAMES = ("127.0.0.1", "localhost", "[::1]")
@@ -110,7 +119,7 @@ def api(store: RunStore, route: str, params: dict[str, str]) -> Any:
     Raises ``BadRequestError``, ``store.UnsafePathError`` or ``store.UnknownRunError``.
     """
     if route == "runs":
-        return {"runs": [run_summary(store.records(run_id)) for run_id in store.run_ids()],
+        return {"runs": [run_summary(records) for records in store.list_records()],
                 "generated_at": time.time()}
     run_id = params.get("run")
     if run_id is None:
@@ -121,22 +130,92 @@ def api(store: RunStore, route: str, params: dict[str, str]) -> Any:
         except ValueError:
             raise BadRequestError("`i` is the rollout's row number") from None
         if route == "audit":
-            return {"i": index, "segments": store.token_audit(run_id, index)}
+            segments = [{**row, "stats": audit_segment_stats(row)} for row in store.token_audit(run_id, index)]
+            return {"i": index, "segments": segments}
         row = store.rollout(run_id, index)
         if row is None:
             raise UnknownRunError(f"rollout {index}")
         return row
-    records = store.records(run_id)
     if route == "snapshot":
+        records = store.records(run_id, streams=SNAPSHOT_STREAMS)
         snapshot = build_snapshot(records)
         if params.get("since") == snapshot["version"]:
             return {"unchanged": True, "version": snapshot["version"], "generated_at": time.time()}
         return {**snapshot, "generated_at": time.time()}
     if route == "rollouts":
-        return {"version": records.version, "rollouts": records.rollouts}
+        include_audit_raw = params.get("include_audit", "").strip().lower()
+        if include_audit_raw in ("", "0", "false"):
+            include_audit = False
+        elif include_audit_raw in ("1", "true"):
+            include_audit = True
+        else:
+            raise BadRequestError("`include_audit` must be 0 or 1")
+        if not any(key in params for key in ("step", "audited", "sort", "limit", "include_i")):
+            streams = ("rollouts", "token_audit") if include_audit else ("rollouts",)
+            records = store.records(run_id, streams=streams)
+            return {"version": records.version, "rollouts": records.rollouts}
+        step_raw = params.get("step", "").strip()
+        step_val: int | None = None
+        if step_raw:
+            try:
+                step_val = int(step_raw)
+            except ValueError:
+                raise BadRequestError("`step` must be an integer") from None
+        audited_raw = params.get("audited", "").strip().lower()
+        if audited_raw in ("", "0", "false"):
+            audited_only = False
+        elif audited_raw in ("1", "true"):
+            audited_only = True
+        else:
+            raise BadRequestError("`audited` must be 0 or 1")
+        sort_by = params.get("sort", "").strip() or "recent"
+        if sort_by not in ROLLOUT_SORTS:
+            raise BadRequestError(f"`sort` must be one of {', '.join(ROLLOUT_SORTS)}")
+        limit_raw = params.get("limit", "").strip()
+        limit_val = DEFAULT_ROLLOUT_LIMIT
+        if limit_raw:
+            try:
+                limit_val = int(limit_raw)
+            except ValueError:
+                raise BadRequestError("`limit` must be a non-negative integer") from None
+            if limit_val < 0:
+                raise BadRequestError("`limit` must be a non-negative integer")
+        include_raw = params.get("include_i", "").strip()
+        include_i: int | None = None
+        if include_raw:
+            try:
+                include_i = int(include_raw)
+            except ValueError:
+                raise BadRequestError("`include_i` must be an integer") from None
+        need_audit = audited_only or sort_by != "recent" or include_audit
+        records = store.records(run_id, streams=("rollouts", "token_audit") if need_audit else ("rollouts",))
+        rows, total, steps = query_rollouts(
+            records.rollouts, step=step_val, audited=audited_only, sort=sort_by, limit=limit_val, include_i=include_i,
+        )
+        return {"version": records.version, "rollouts": rows, "total": total, "steps": steps}
     if route == "trace":
-        return chrome_trace(records.events)
+        download_raw = params.get("download", "").strip().lower()
+        if download_raw in ("", "0", "false"):
+            download = False
+        elif download_raw in ("1", "true"):
+            download = True
+        else:
+            raise BadRequestError("`download` must be 0 or 1")
+        if not download:
+            records = store.records(run_id, streams=("events",))
+            return chrome_trace(records.events, repack_overlaps=False, is_async=False)
+        records = store.records(run_id, streams=("metrics", "events", "rollouts"))
+        metrics = rows_by_step(records.metrics)
+        run_is_async = is_async_run(records.run, metrics)
+        counters = reconciled_buffer_counters(records) if run_is_async else None
+        return chrome_trace(
+            records.events,
+            repack_overlaps=True,
+            buffer_counters=counters,
+            is_async=run_is_async,
+        )
     if route == "csv":
+        records = store.records(run_id, streams=("metrics", "eval"))
         return metrics_csv(records.metrics, records.evals)
     raise BadRequestError("unknown route")
 

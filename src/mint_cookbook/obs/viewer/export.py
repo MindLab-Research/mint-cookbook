@@ -55,18 +55,56 @@ def offline_policy(script_text: str) -> str:
     return OFFLINE_POLICY.format(script=script_hash(script_text))
 
 
+def _select_audited(index: list[dict[str, Any]], audit_limit: int) -> list[dict[str, Any]]:
+    """Choose up to ``audit_limit`` audited rollouts for an offline bundle: per-step worst spike
+    (by ``max_abs_diff``) union global top spikes union most recent, so early-step spikes remain
+    inspectable in offline reports while bounding report size."""
+    if audit_limit <= 0:
+        return []
+    audited = [row for row in index if row.get("audit")]
+    if len(audited) <= audit_limit:
+        return audited
+
+    def score(row: dict[str, Any]) -> tuple[int, float, float, int]:
+        summary = row.get("audit_summary")
+        if isinstance(summary, dict) and summary.get("max_abs_diff") is not None:
+            k3 = summary.get("k3_kl")
+            return (1, float(summary["max_abs_diff"]), float(k3) if k3 is not None else -1.0, int(row["i"]))
+        return (0, 0.0, 0.0, int(row["i"]))
+
+    by_step: dict[Any, dict[str, Any]] = {}
+    for row in audited:
+        step = row.get("step")
+        if step not in by_step or score(row) > score(by_step[step]):
+            by_step[step] = row
+    per_step = sorted(by_step.values(), key=score, reverse=True)
+    top_global = sorted(audited, key=score, reverse=True)[: max(audit_limit // 4, 1)]
+    recent = list(reversed(audited))
+
+    chosen: dict[int, dict[str, Any]] = {}
+    for bucket in (per_step, top_global, recent):
+        for row in bucket:
+            if len(chosen) >= audit_limit:
+                break
+            chosen.setdefault(int(row["i"]), row)
+        if len(chosen) >= audit_limit:
+            break
+    return [chosen[idx] for idx in sorted(chosen)]
+
+
 def build_bundle(store: RunStore, run_ids: list[str] | None = None, *, rollout_limit: int = ROLLOUT_LIMIT,
                  audit_limit: int = AUDIT_LIMIT) -> dict[str, Any]:
     """The API answers for ``run_ids`` (every run when ``None``), keyed by route and then by run id.
 
-    Rollout rows and token audits are large, so only the most recent ``rollout_limit`` rows and
-    ``audit_limit`` audited rollouts of each run are bundled; ``limits`` records what was left out.
+    Rollout rows and token audits are large, so only the most recent ``rollout_limit`` full rollouts and
+    up to ``audit_limit`` audited rollouts (per-step worst spikes union global top spikes union most
+    recent) of each run are bundled; ``limits`` records what was left out.
     """
-    listing = api(store, "runs", {})
-    known = [run["id"] for run in listing["runs"]]
+    known = store.run_ids()
     chosen = known if run_ids is None else list(dict.fromkeys(run_ids))
     for run_id in chosen:  # raises on an unsafe or unknown id before anything is written
         store.records(run_id)
+    listing = api(store, "runs", {})
     bundle: dict[str, Any] = {
         "runs": {**listing, "runs": [run for run in listing["runs"] if run["id"] in chosen]},
         "snapshot": {}, "rollouts": {}, "rollout": {}, "audit": {}, "trace": {}, "csv": {}, "limits": {},
@@ -74,11 +112,12 @@ def build_bundle(store: RunStore, run_ids: list[str] | None = None, *, rollout_l
     }
     for run_id in chosen:
         params = {"run": run_id}
-        for route in ("snapshot", "rollouts", "trace", "csv"):
+        for route in ("snapshot", "trace", "csv"):
             bundle[route][run_id] = api(store, route, params)
+        bundle["rollouts"][run_id] = api(store, "rollouts", {**params, "include_audit": "1"})
         index = bundle["rollouts"][run_id]["rollouts"]
         kept = index[-rollout_limit:] if rollout_limit else []
-        audited = [row for row in kept if row["audit"]][-audit_limit:] if audit_limit else []
+        audited = _select_audited(index, audit_limit)
         bundle["rollout"][run_id] = {str(row["i"]): api(store, "rollout", {**params, "i": str(row["i"])})
                                      for row in kept}
         bundle["audit"][run_id] = {str(row["i"]): api(store, "audit", {**params, "i": str(row["i"])})
@@ -125,7 +164,7 @@ def export_html(store: RunStore, out_path: str | Path, run_ids: list[str] | None
 def export_perfetto(store: RunStore, out_path: str | Path, run_id: str) -> Path:
     """Write one run's timeline as a Chrome Trace JSON file (open it at ``ui.perfetto.dev``)."""
     out = _output(store, out_path)
-    trace = api(store, "trace", {"run": run_id})
+    trace = api(store, "trace", {"run": run_id, "download": "1"})
     out.parent.mkdir(parents=True, exist_ok=True)
     out.write_text(json.dumps(trace, ensure_ascii=False, allow_nan=False) + "\n", encoding="utf-8")
     return out

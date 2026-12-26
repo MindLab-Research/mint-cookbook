@@ -11,14 +11,18 @@ import tracemalloc
 
 import pytest
 
+from mint_cookbook.obs.metrics import compute_train_infer_mismatch
 from mint_cookbook.obs.run import RunWriter
 from mint_cookbook.obs.viewer import store as store_module
 from mint_cookbook.obs.viewer.store import (
+    SPIKE_TOKEN_LIMIT,
     RunStore,
     Tail,
     UnknownRunError,
     UnsafePathError,
+    audit_segment_stats,
     check_run_id,
+    query_rollouts,
     redact_text,
     rollout_index_row,
     sanitize,
@@ -423,7 +427,7 @@ def test_the_store_opens_files_for_reading_only():
     for forbidden in ('"w"', '"a"', '"wb"', '"ab"', '"r+', '"xb"', "write_text", "write_bytes", ".unlink(", ".mkdir(",
                       ".rename(", "os.replace", "os.remove", ".touch(", "shutil", ".truncate("):
         assert forbidden not in source, forbidden
-    assert source.count('.open("rb")') == 3 and "read_bytes" in source
+    assert source.count('.open("rb")') == 4 and "read_bytes" in source
 
 
 # ===== Redaction =====
@@ -554,3 +558,336 @@ def test_a_broken_or_oversized_run_file_reads_as_empty(tmp_path, monkeypatch):
     monkeypatch.setattr(store_module, "MAX_RUN_FILE_BYTES", 8)
     (run / "run.json").write_text('{"config": {"rank": 16}}')
     assert store.records("run").run == {}
+
+
+# ===== Audit summary and query_rollouts =====
+
+
+def test_audit_summary_matches_compute_train_infer_mismatch_sign_and_multi_segment(tmp_path):
+    """``audit_summary`` uses the exact same ``delta = trainer - behavior`` sign and K3 KL definition as
+    ``obs.metrics.compute_train_infer_mismatch``, rolls up multi-segment trajectories, ignores prompt or
+    non-finite entries, and redacts/truncates ``spike_token``."""
+    writer = RunWriter(tmp_path / "run")
+    writer.log_rollout({"step": 7, "rollout_id": "multi/0", "reward": 1.0, "segments": [{"index": 0}, {"index": 1}]})
+    writer.log_rollout({"step": 7, "rollout_id": "unaudited/0", "reward": 0.0})
+    writer.log_rollout({"step": 7, "rollout_id": "no-trainer/0", "reward": 0.0})
+    # Segment 0: negative delta = -5.0 has largest |delta| (k3 = exp(-5) - (-5) - 1 ≈ 4.00674)
+    # Prompt token 0 has huge fake diff (-50.0) and must be ignored because action_mask == 0.
+    seg0_beh = [-0.1, -1.0, -0.5]
+    seg0_trn = [-50.1, -6.0, -0.7]
+    # Segment 1: positive delta = +4.0 has smaller |delta| (4.0) than seg 0, but much larger single-token k3
+    # (exp(4) - 4 - 1 ≈ 49.59815), proving sign direction (trainer - behavior) is not inverted!
+    seg1_beh = [None, -5.0, -1.0]
+    seg1_trn = [None, -1.0, float("nan")]
+    writer.log_token_audit({
+        "step": 7, "rollout_id": "multi/0", "segment_index": 0, "num_segments": 2,
+        "token_ids": [10, 11, 12], "token_texts": ["prompt", f"prefix-{KEY}-" + "z" * 60, "ok"],
+        "action_mask": [0, 1, 1], "behavior_logprobs": seg0_beh, "trainer_logprobs": seg0_trn,
+        "mis_masked": [True, True, False],
+    })
+    writer.log_token_audit({
+        "step": 7, "rollout_id": "multi/0", "segment_index": 1, "num_segments": 2,
+        "token_ids": [20, 21, 22], "token_texts": ["p", "+", "nan"],
+        "action_mask": [0, 1, 1], "behavior_logprobs": seg1_beh, "trainer_logprobs": seg1_trn,
+        "mis_masked": [None, True, False],
+    })
+    writer.log_token_audit({
+        "step": 7, "rollout_id": "no-trainer/0", "segment_index": 0,
+        "token_ids": [1, 2], "action_mask": [0, 1], "behavior_logprobs": [None, -0.2],
+    })
+
+    store = RunStore(tmp_path)
+    records = store.records("run")
+    by_id = {row["rollout_id"]: row for row in records.rollouts}
+
+    # Exact reference from obs/metrics.py over the 3 active finite tokens across both segments.
+    datum = type("D", (), {"loss_fn_inputs": {"logprobs": [-1.0, -0.5, -5.0], "weights": [1.0, 1.0, 1.0]}})()
+    expected = compute_train_infer_mismatch([datum], [[-6.0, -0.7, -1.0]])
+
+    summary = by_id["multi/0"]["audit_summary"]
+    assert summary["active_tokens"] == 3
+    assert summary["mis_masked"] == 2  # prompt token's mis_masked=True was ignored
+    assert summary["max_abs_diff"] == pytest.approx(expected["train_infer_mismatch/max_abs_logp_diff"], rel=1e-9)
+    assert summary["k3_kl"] == pytest.approx(expected["train_infer_mismatch/k3_kl"], rel=1e-9)
+    assert summary["spike_seg"] == 0 and summary["spike_pos"] == 1
+    assert summary["spike_delta"] == pytest.approx(-5.0)
+    assert summary["spike_k3"] == pytest.approx(store_module.math.exp(-5.0) - (-5.0) - 1.0, rel=1e-9)
+    assert summary["k3_spike_seg"] == 1 and summary["k3_spike_pos"] == 1
+    assert summary["max_token_k3"] == pytest.approx(store_module.math.exp(4.0) - 4.0 - 1.0, rel=1e-9)
+    assert KEY not in summary["spike_token"] and "***" in summary["spike_token"]
+    assert len(summary["spike_token"]) <= SPIKE_TOKEN_LIMIT
+
+    assert by_id["unaudited/0"]["audit_summary"] is None
+    assert by_id["no-trainer/0"]["audit_summary"]["active_tokens"] == 0
+    assert by_id["no-trainer/0"]["audit_summary"]["max_abs_diff"] is None
+
+    # Truncating/replacing token_audit.jsonl resets audit_meta cleanly.
+    (tmp_path / "run" / "token_audit.jsonl").unlink()
+    assert store.records("run").rollouts[0]["audit_summary"] is None
+
+
+def test_query_rollouts_filters_and_sorts_before_truncating_beyond_500_rows(tmp_path):
+    """With >500 rollouts across many steps, an extreme spike in an early step is never pushed out by
+    newer steps when filtering by ``step`` or sorting by ``max_abs_diff`` / ``k3_kl`` / ``mis_masked``."""
+    run = tmp_path / "run"
+    run.mkdir()
+    rollout_rows, audit_rows = [], []
+    for step in range(1, 66):  # 650 rollouts total (> DEFAULT_ROLLOUT_LIMIT = 500)
+        for slot in range(10):
+            rid = f"s{step:02d}/r{slot}"
+            rollout_rows.append({"step": step, "rollout_id": rid, "reward": 1.0 if slot % 2 else 0.0})
+            if slot < 2:  # 130 audited rollouts across all 65 steps
+                if step == 5 and slot == 1:
+                    delta, mis, tok = -13.63628, [False, True, True, True], "."
+                elif step == 12 and slot == 0:
+                    delta, mis, tok = 5.5, [False, True, False, False], "+"
+                elif step == 20 and slot == 0:
+                    delta, mis, tok = -1.5, [False, True, True, True, True], " "
+                else:
+                    delta, mis, tok = -0.02, [False, False, False, False], "a"
+                n = len(mis)
+                audit_rows.append({
+                    "step": step, "rollout_id": rid, "segment_index": 0, "num_segments": 1,
+                    "token_ids": list(range(n)), "token_texts": ["p", "x", "y", tok, "z"][:n],
+                    "action_mask": [0, *([1] * (n - 1))],
+                    "behavior_logprobs": [None, *([-1.0] * (n - 1))],
+                    "trainer_logprobs": [None, *([-1.0] * (n - 2)), -1.0 + delta],
+                    "mis_masked": [None, *mis[1:]],
+                })
+    append(run / "rollouts.jsonl", *rollout_rows)
+    append(run / "token_audit.jsonl", *audit_rows)
+
+    records = RunStore(tmp_path).records("run")
+    assert len(records.rollouts) == 650
+
+    by_abs, total, steps = query_rollouts(records.rollouts, audited=True, sort="max_abs_diff", limit=50)
+    assert total == 130 and len(by_abs) == 50 and steps == list(range(1, 66))
+    assert by_abs[0]["rollout_id"] == "s05/r1"
+    assert by_abs[0]["audit_summary"]["spike_pos"] == 3 and by_abs[0]["audit_summary"]["spike_token"] == "."
+    assert by_abs[0]["audit_summary"]["max_abs_diff"] == pytest.approx(13.63628)
+
+    by_k3, _, _ = query_rollouts(records.rollouts, audited=True, sort="k3_kl", limit=10)
+    assert by_k3[0]["rollout_id"] == "s12/r0"  # positive delta +5.5 yields largest k3_kl
+
+    by_mis, _, _ = query_rollouts(records.rollouts, audited=True, sort="mis_masked", limit=10)
+    assert by_mis[0]["rollout_id"] == "s20/r0" and by_mis[0]["audit_summary"]["mis_masked"] == 4
+
+    by_recent, _, _ = query_rollouts(records.rollouts, audited=True, sort="recent", limit=10)
+    assert by_recent[0]["step"] == 65 and by_recent[0]["i"] > by_recent[1]["i"]
+
+    step5_only, step5_total, step5_steps = query_rollouts(
+        records.rollouts, step=5, audited=True, sort="max_abs_diff", limit=500,
+    )
+    assert step5_total == 2 and len(step5_only) == 2 and step5_steps == list(range(1, 66))
+    assert step5_only[0]["rollout_id"] == "s05/r1"
+
+    # Deep-link include_i preserves an older row that fell outside the top-N sliced window.
+    with_pinned, total_pinned, _ = query_rollouts(
+        records.rollouts, audited=True, sort="max_abs_diff", limit=5, include_i=0,
+    )
+    assert total_pinned == 130 and len(with_pinned) == 6 and with_pinned[-1]["i"] == 0
+
+
+def test_stale_masked_weight_zero_token_is_excluded_like_compute_train_infer_mismatch(tmp_path):
+    """P1-1: When ``weights`` is a list, a stale-masked token (``weight == 0``) with a huge ``|Δ| = 9.0``
+    is excluded from ``audit_summary`` and ``audit_segment_stats``, matching ``compute_train_infer_mismatch``."""
+    writer = RunWriter(tmp_path / "run")
+    writer.log_rollout({"step": 1, "rollout_id": "stale/0", "reward": 1.0, "segments": [{"index": 0}]})
+    # 1 prompt token + 1 stale-masked token (weight=0, delta=-9.0) + 2 active supervised tokens (weight=1.0).
+    beh = [None, -1.0, -0.5, -0.8]
+    trn = [None, -10.0, -0.6, -0.92]
+    wts = [None, 0.0, 1.0, 1.0]
+    row = {
+        "step": 1, "rollout_id": "stale/0", "segment_index": 0, "num_segments": 1,
+        "token_ids": [1, 2, 3, 4], "token_texts": ["p", "STALE", "ok1", "ok2"],
+        "action_mask": [0, 1, 1, 1], "weights": wts,
+        "behavior_logprobs": beh, "trainer_logprobs": trn,
+        "mis_masked": [None, True, False, False],
+    }
+    writer.log_token_audit(row)
+
+    store = RunStore(tmp_path)
+    records = store.records("run")
+    summary = records.rollouts[0]["audit_summary"]
+    seg_stats = audit_segment_stats(store.token_audit("run", 0)[0])
+
+    datum = type("D", (), {"loss_fn_inputs": {"logprobs": [-1.0, -0.5, -0.8], "weights": [0.0, 1.0, 1.0]}})()
+    expected = compute_train_infer_mismatch([datum], [[-10.0, -0.6, -0.92]])
+
+    assert summary["active_tokens"] == int(expected["train_infer_mismatch/tokens"]) == 2
+    assert summary["max_abs_diff"] == pytest.approx(expected["train_infer_mismatch/max_abs_logp_diff"], rel=1e-6)
+    assert summary["k3_kl"] == pytest.approx(expected["train_infer_mismatch/k3_kl"], rel=1e-6)
+    assert summary["spike_pos"] == 3 and summary["spike_token"] == "ok2" and summary["mis_masked"] == 0
+
+    assert seg_stats["sampled"] == 3 and seg_stats["trained"] == 2 and seg_stats["active"] == 2
+    assert seg_stats["max_abs_diff"] == pytest.approx(expected["train_infer_mismatch/max_abs_logp_diff"], rel=1e-6)
+    assert seg_stats["mean_k3"] == pytest.approx(expected["train_infer_mismatch/k3_kl"], rel=1e-6)
+    assert seg_stats["top_abs_pos"] == 3 and seg_stats["deltas"][1] is None and seg_stats["k3s"][1] is None
+    assert [it["pos"] for it in seg_stats["outliers_abs"]] == [3, 2]
+
+
+def test_huge_integers_and_float_steps_never_overflow_or_mismatch_filter(tmp_path):
+    """P2-2 & P2-7: JSON integers like ``10**400`` never raise ``OverflowError`` in ``_number`` /
+    ``_is_active_mask`` / ``audit_segment_stats``, and non-integer float steps are never listed as
+    unfilterable integer steps."""
+    run = tmp_path / "run"
+    run.mkdir()
+    huge = 10**400
+    append(
+        run / "rollouts.jsonl",
+        {"step": 1, "rollout_id": "huge/0", "reward": huge},
+        {"step": 2.5, "rollout_id": "frac/0", "reward": 1.0},
+        {"step": 3.0, "rollout_id": "whole-float/0", "reward": 1.0},
+    )
+    append(
+        run / "token_audit.jsonl",
+        {"step": 1, "rollout_id": "huge/0", "segment_index": 0, "token_ids": [1, 2, 3],
+         "action_mask": [huge, 1, 1], "weights": [None, huge, 1.0],
+         "behavior_logprobs": [None, huge, -0.5], "trainer_logprobs": [None, -1.0, -1.5]},
+        {"step": 2.5, "rollout_id": "frac/0", "segment_index": 0, "token_ids": [1, 2],
+         "action_mask": [0, 1], "behavior_logprobs": [None, -0.5], "trainer_logprobs": [None, -0.6]},
+        {"step": 3.0, "rollout_id": "whole-float/0", "segment_index": 0, "token_ids": [1, 2],
+         "action_mask": [0, 1], "behavior_logprobs": [None, -0.5], "trainer_logprobs": [None, -0.7]},
+    )
+    store = RunStore(tmp_path)
+    records = store.records("run")
+    by_id = {row["rollout_id"]: row for row in records.rollouts}
+    assert by_id["huge/0"]["reward"] is None
+    assert by_id["huge/0"]["audit_summary"]["active_tokens"] == 1
+    assert by_id["huge/0"]["audit_summary"]["spike_pos"] == 2
+    seg_stats = audit_segment_stats(store.token_audit("run", 0)[0])
+    assert seg_stats["active"] == 1 and seg_stats["top_abs_pos"] == 2
+
+    rows, total, steps = query_rollouts(records.rollouts, audited=True, sort="max_abs_diff")
+    assert total == 3 and steps == [1, 3]  # 2.5 is not emitted as phantom step 2; 3.0 matches integer step 3
+    step3_rows, step3_total, _ = query_rollouts(records.rollouts, step=3, audited=True)
+    assert step3_total == 1 and step3_rows[0]["rollout_id"] == "whole-float/0"
+
+
+def test_lazy_list_records_and_snapshot_streams_do_not_open_heavy_streams(tmp_path, monkeypatch):
+    """Cold ``list_records`` never opens ``token_audit.jsonl``, ``events.jsonl`` or ``checkpoints.jsonl``,
+    counts ``rollouts.jsonl`` via stat-cached binary newlines without JSON parsing, tracks live growth
+    even for an already-opened run, keeps ``snapshot`` version stable across pure lazy loading, and
+    returns non-blocking results while a run lock is held."""
+    for name in ("run-a", "run-b"):
+        with RunWriter(tmp_path / name) as writer:
+            writer.write_run(mode="sync", model="m")
+            writer.log_metrics({"critic/rewards/mean": 0.5, "math/num_graded": 8, "timing_s/train": 1.0}, step=1)
+            writer.log_eval({"pass_at_1": 0.5, "num_total": 4}, step=0)
+            writer.log_rollout({"step": 1, "rollout_id": f"{name}/0", "reward": 1.0,
+                                "segments": [{"index": 0, "turns": [{"response_text": "hello"}]}]})
+            writer.log_token_audit({
+                "step": 1, "rollout_id": f"{name}/0", "segment_index": 0, "num_segments": 1,
+                "token_ids": [1, 2], "token_texts": ["p", "!"], "action_mask": [0, 1], "weights": [None, 1.0],
+                "behavior_logprobs": [None, -0.5], "trainer_logprobs": [None, -5.5],
+            })
+        append(tmp_path / name / "events.jsonl",
+               {"name": "s", "cat": "step", "ph": "X", "pid": 1, "tid": 0, "ts": 10, "dur": 5, "args": {"step": 1}})
+
+    opened: list[tuple[str, str]] = []
+    real_open = store_module.Path.open
+
+    def spy_open(path, *args, **kwargs):
+        if path.parent.parent == tmp_path:
+            opened.append((path.parent.name, path.name))
+        return real_open(path, *args, **kwargs)
+
+    monkeypatch.setattr(store_module.Path, "open", spy_open)
+    store = RunStore(tmp_path)
+
+    # 1. Cold list_records: counts rollouts.jsonl lines (1), never touches token_audit/events/checkpoints.
+    listed = store.list_records()
+    assert [r.run_id for r in listed] == ["run-a", "run-b"]
+    assert not any(fname in ("token_audit.jsonl", "events.jsonl", "checkpoints.jsonl")
+                   for _, fname in opened), opened
+    for rec in listed:
+        assert rec.files["token_audit"]["bytes"] > 0 and rec.files["token_audit"]["rows"] == 0
+        assert rec.files["rollouts"]["rows"] == 1 and rec.updated_at is not None
+
+    # Warm list_records hits stat cache: does not re-open rollouts.jsonl.
+    opened.clear()
+    listed_warm = store.list_records()
+    assert [r.files["rollouts"]["rows"] for r in listed_warm] == [1, 1]
+    assert not any(fname == "rollouts.jsonl" for _, fname in opened), opened
+
+    # 2. SNAPSHOT_STREAMS loads rollouts/events for run-a only; token_audit.jsonl is never opened.
+    opened.clear()
+    snap_a = store.records("run-a", streams=store_module.SNAPSHOT_STREAMS)
+    assert len(snap_a.rollouts) == 1 and len(snap_a.events) == 1
+    assert snap_a.files["token_audit"]["bytes"] > 0 and snap_a.files["token_audit"]["rows"] == 0
+    assert snap_a.rollouts[0]["audit"] == []
+    assert not any(fname == "token_audit.jsonl" for _, fname in opened), opened
+    assert not any(run_name == "run-b" for run_name, _ in opened), opened
+
+    # 3. Lazy token_audit indexing for run-a does NOT mutate snapshot version or touch run-b.
+    opened.clear()
+    audit_a = store.token_audit("run-a", 0)
+    assert len(audit_a) == 1 and audit_a[0]["token_texts"] == ["p", "!"]
+    assert ("run-a", "token_audit.jsonl") in opened
+    assert not any(run_name == "run-b" for run_name, _ in opened), opened
+    snap_after_lazy = store.records("run-a", streams=store_module.SNAPSHOT_STREAMS)
+    assert snap_after_lazy.files["token_audit"]["rows"] == 1
+    assert snap_after_lazy.version == snap_a.version  # pure lazy load must not invalidate snapshot cache
+
+    # 4. Live growth after opening updates list_records rollouts, snapshot version, and audit_summary.
+    append(tmp_path / "run-a" / "metrics.jsonl", {"step": 2, "critic/rewards/mean": 0.7, "timing_s/train": 1.0})
+    append(tmp_path / "run-a" / "rollouts.jsonl", {"step": 2, "rollout_id": "run-a/1", "reward": 0.0})
+    append(tmp_path / "run-a" / "token_audit.jsonl", {
+        "step": 2, "rollout_id": "run-a/1", "segment_index": 0, "num_segments": 1,
+        "token_ids": [1, 2], "token_texts": ["p", "?"], "action_mask": [0, 1], "weights": [None, 1.0],
+        "behavior_logprobs": [None, -0.5], "trainer_logprobs": [None, -8.5],
+    })
+    listed_grown = {r.run_id: r for r in store.list_records()}
+    assert listed_grown["run-a"].files["rollouts"]["rows"] == 2
+    assert listed_grown["run-a"].metrics[-1]["step"] == 2
+    snap_grown = store.records("run-a", streams=store_module.SNAPSHOT_STREAMS)
+    assert snap_grown.version != snap_a.version
+    assert [row["audit"] for row in snap_grown.rollouts] == [[], []]  # P2-c: consistent non-audit view
+    audited_grown = store.records("run-a", streams=("rollouts", "token_audit"))
+    assert [row["audit"] for row in audited_grown.rollouts] == [[0], [0]]
+    assert audited_grown.rollouts[1]["audit_summary"]["max_abs_diff"] == pytest.approx(8.0)
+
+    # 5. Non-blocking list_records when run-a's lock is held by heavy indexing.
+    run_a_obj = store._run("run-a")
+    assert run_a_obj.lock.acquire(blocking=False)
+    try:
+        fast_list = store.list_records()
+        assert [r.run_id for r in fast_list] == ["run-a", "run-b"]
+        # Also verify cold-lock fallback (no summary_cache yet) still does not block.
+        run_a_obj.summary_cache = None
+        cold_fast_list = store.list_records()
+        assert {r.run_id: r.files["rollouts"]["rows"] for r in cold_fast_list} == {"run-a": 2, "run-b": 1}
+    finally:
+        run_a_obj.lock.release()
+
+    # 6. Deleting token_audit.jsonl clears cached audit rows on the next snapshot peek without polling it.
+    (tmp_path / "run-a" / "token_audit.jsonl").unlink()
+    after_unlink = store.records("run-a", streams=store_module.SNAPSHOT_STREAMS)
+    assert "token_audit" not in after_unlink.files and after_unlink.rollouts[0]["audit"] == []
+
+
+def test_store_reads_instant_and_counter_events_and_records_stream_stamps(tmp_path):
+    run_dir = tmp_path / "async-ev"
+    with RunWriter(run_dir) as writer:
+        writer.write_run(mode="async")
+        writer.log_metrics({"timing_s/train": 1.0}, step=1)
+        writer.log_rollout({"step": 1, "rollout_id": "g1/r000", "group_id": "g1", "reward": 1.0,
+                            "latency_s": 2.5, "min_policy_version": 0, "max_policy_version": 0})
+    append(run_dir / "events.jsonl",
+           {"name": "rollout", "cat": "rollout", "ph": "X", "pid": 2, "tid": 0, "ts": 100, "dur": 500, "args": {}},
+           {"name": "group_ready", "cat": "async", "ph": "i", "s": "g", "pid": 0, "tid": 0, "ts": 600,
+            "args": {"group_id": "g1"}},
+           {"name": "buffer", "cat": "async", "ph": "C", "pid": 0, "tid": 0, "ts": 600,
+            "args": {"ready": 1, "running": 0}},
+           {"name": "ignored", "cat": "other", "ph": "Z", "ts": 700, "args": {}},
+           {"name": "bad_i", "cat": "async", "ph": "i", "ts": "nan", "args": {}})
+    store = RunStore(tmp_path)
+    records = store.records("async-ev")
+    assert [e["ph"] for e in records.events] == ["X", "i", "C"]
+    assert records.events[1]["s"] == "g" and records.events[2]["args"] == {"ready": 1, "running": 0}
+    assert records.rollouts[0]["latency_s"] == 2.5
+    for stream_name in ("metrics", "events", "rollouts"):
+        mtime_ns, size = records.stream_stamps[stream_name]
+        assert mtime_ns > 0 and size > 0
+
+
