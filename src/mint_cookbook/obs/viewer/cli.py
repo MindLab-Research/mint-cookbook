@@ -95,12 +95,12 @@ def _serve(store: RunStore, args: argparse.Namespace, stop: threading.Event) -> 
         if not is_loopback(args.host):
             print(f"warning: listening on {args.host}: anyone who can reach this machine can read these runs",
                   file=sys.stderr)
-        print(f"mint-obs: {len(store.run_ids())} run(s), read-only, at {server.url} (Ctrl+C to stop)", flush=True)
-        if not args.no_open:
-            webbrowser.open(server.url)
         in_main_thread = threading.current_thread() is threading.main_thread()  # signals are delivered there only
         previous = signal.signal(signal.SIGTERM, _terminate) if in_main_thread else None
         try:
+            print(f"mint-obs: {len(store.run_ids())} run(s), read-only, at {server.url} (Ctrl+C to stop)", flush=True)
+            if not args.no_open:
+                webbrowser.open(server.url)
             server.serve_forever(poll_interval=0.2)
         except KeyboardInterrupt:
             print(file=sys.stderr)

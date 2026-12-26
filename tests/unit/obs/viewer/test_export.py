@@ -278,7 +278,7 @@ def test_the_report_draws_the_overview_six_cards_six_panels_and_a_collapsed_expl
     drawn = render_states(
         script, bundle, [plain, drawer, locked, overlaid, alias, f"#tab=timeline&run={run}&step=3"],
         tmp_path / "node",
-        clicks=[*((locked, act) for act in ("lock", "ema", "goto", "latest", "drill", "step")), (drawer, "pin")],
+        clicks=[*((locked, act) for act in ("ema", "goto", "latest", "drill", "step")), (drawer, "pin")],
         typed=[(drawer, "mismatch"), (drawer, "OFF-POLICY"), (drawer, "no such metric")])
     if drawn is None:  # no Node on this machine: the static check of app.js still holds
         return
@@ -316,9 +316,9 @@ def test_the_report_draws_the_overview_six_cards_six_panels_and_a_collapsed_expl
     assert found["mismatch"] == by_name | set(snapshot["groups"][2]["names"]) and len(by_name) == 9
     assert snapshot["groups"][1]["title"] == "Off-Policy"
     assert found["OFF-POLICY"] == set(snapshot["groups"][1]["names"]) and found["no such metric"] == set()
-    # A locked step is marked on every panel and offers the three jumps.
+    # A focused step offers the three jumps without drawing a persistent vertical line across the panels.
     held = drawn["out"][locked]["page"]
-    assert held.count('class="plock"') == 6 and page.count('class="plock"') == 0
+    assert 'class="plock' not in held and 'class="plock' not in page
     assert re.findall(r'data-act="goto" data-tab="([a-z]+)" data-step="3"', held) == [
         "trajectories", "audit", "timeline"]
     # Another run is laid over the four panels that compare, dashed; EMA keeps the raw line, faint.
@@ -330,7 +330,6 @@ def test_the_report_draws_the_overview_six_cards_six_panels_and_a_collapsed_expl
     assert 'data-act="ema" aria-pressed="true"' in drawn["out"][overlaid]["page"]
     # The clicks, by the address each one leaves.
     after = {state.split(" click ")[1]: parts["hash"] for state, parts in drawn["out"].items() if " click " in state}
-    assert re.search(r"[#&]step=\d+", after["lock 0"]) and "step=3" not in after["lock 0"]  # another step: now locked
     assert "ema=1" in after["ema 0"] and "step=" not in after["latest 0"]
     assert [after[f"goto {at}"].split("&")[0] for at in range(3)] == [
         "#tab=trajectories", "#tab=audit", "#tab=timeline"]
@@ -395,7 +394,7 @@ def test_the_overview_draws_a_run_with_no_step_one_step_many_steps_or_only_an_ev
     states = {name: f"#tab=overview&run={name}" for name in ("empty", "one", "long", "evaluated")}
     mixed = "#tab=overview&run=long&cmp=one&cmp=evaluated&cmp=empty&ema=1&step=65"
     drawn = render_states(script, bundle, [*states.values(), mixed, "#tab=overview&run=evaluated&cmp=long"],
-                          tmp_path / "node", clicks=[(states["one"], "lock"), (states["evaluated"], "lock")])
+                          tmp_path / "node")
     if drawn is None:
         return
     assert drawing_problems(drawn) == []
@@ -412,7 +411,6 @@ def test_the_overview_draws_a_run_with_no_step_one_step_many_steps_or_only_an_ev
     assert set(one) >= {"learning", "length", "signal", "drift", "timing"} and "pline" not in one["learning"]
     assert one["learning"].count('class="pdot') == 1 and '<text class="pval"' in one["learning"]
     assert ">0.4</text>" in one["learning"] and ">120</text>" in one["length"] and "pfill" in one["signal"]
-    assert re.search(r"[#&]step=1\b", drawn["out"][f"{states['one']} click lock 0"]["hash"])
     # Many steps: lines without a mark per point, and a thinned step axis.
     long = panels_of(pages["long"])
     assert list(long) == list(PANELS) and all("pmark" not in long[key] for key in ("length", "drift"))
@@ -425,11 +423,10 @@ def test_the_overview_draws_a_run_with_no_step_one_step_many_steps_or_only_an_ev
     evaluated = panels_of(pages["evaluated"])
     assert pages["evaluated"].count("eval-only") == 2
     assert "no optimizer step: this run only evaluates" in pages["evaluated"]
-    assert 'data-panel="eval_breakdown" data-act="lock" data-step="0"' in evaluated["eval_breakdown"]
+    assert 'data-panel="eval_breakdown" data-step="0"' in evaluated["eval_breakdown"]
     assert evaluated["eval_breakdown"].count('class="pfill') == 2 and "pline" not in evaluated["learning"]
-    assert drawn["out"][f"{states['evaluated']} click lock 0"]["hash"].endswith("step=0")
     # Runs of every shape laid over one another.
-    assert drawn["out"][mixed]["page"].count('class="plock"') == 6 and "pring" in drawn["out"][mixed]["page"]
+    assert 'class="plock' not in drawn["out"][mixed]["page"] and "pring" in drawn["out"][mixed]["page"]
 
 
 def test_a_pin_or_a_run_named_like_an_object_property_finds_nothing_inherited(tmp_path):
@@ -448,7 +445,7 @@ def test_a_pin_or_a_run_named_like_an_object_property_finds_nothing_inherited(tm
               for run, other in (("plain", "constructor"), ("constructor", "toString"), ("toString", "plain"))]
     states += [f"#tab={tab}&run=constructor" for tab in ("trajectories", "audit", "timeline")]
     stored = json.dumps([*inherited, "loss", "loss", "constructor"])
-    drawn = render_states(script, bundle, states, tmp_path / "node", clicks=[(states[0], "pin"), (states[1], "lock")],
+    drawn = render_states(script, bundle, states, tmp_path / "node", clicks=[(states[0], "pin")],
                           storage={"mint-obs-pins": stored})
     if drawn is None:
         return
@@ -553,6 +550,116 @@ def test_stale_run_badge_and_tooltip_render_cleanly_in_the_report(tmp_path):
     assert drawing_problems(drawn) == []
     assert '<span class="badge stale" data-tip=' in drawn["out"][state]["page"]
     assert any(views_module._stale_note() in tip for tip in drawn["out"][state]["tips"])
+
+
+def test_learning_curve_grid_encloses_points_without_persistent_lock_line(tmp_path):
+    """Regression for --skip-initial-eval with step=1 in URL and an interrupted step 5:
+    the Y grid spans [14.0, 176.0] so points stay inside the grid, no persistent .plock vertical line
+    or click-to-lock action is drawn on Overview panels, and the note omits the step 0 baseline."""
+    runs = tmp_path / "runs"
+    with RunWriter(runs / "sync-skip") as writer:
+        writer.write_run(mode="sync", config={"total_steps": 50, "skip_initial_eval": True})
+        for step, reward in enumerate((0.5, 0.484375, 0.3875, 0.5375), 1):
+            writer.log_metrics({
+                "critic/rewards/mean": reward, "response_length/mean": 4500.0 + step * 1000.0,
+                "response_length/clip_ratio": 0.0 if step < 4 else 0.0875,
+                "rollout_corr/k3_kl": 0.011, "train_infer_mismatch/k3_kl": 0.012,
+                "rollout_corr/rollout_is_eff_sample_size": 0.98,
+                "timing_s/rollout": 350.0, "timing_s/train": 80.0, "timing_s/publish": 50.0, "timing_s/step": 480.0,
+            }, step=step)
+        for step in range(1, 6):  # step 5 logged rollouts and checkpoints before aborting prior to metrics.jsonl
+            for group in range(2):
+                for at, reward in enumerate((1.0, 0.0 if group == 0 else 1.0)):
+                    writer.log_rollout({"step": step, "group_id": f"g{group}@{step}",
+                                        "rollout_id": f"r-{step}-{group}-{at}", "reward": reward,
+                                        "outcome": {"status": "verdict"}})
+        writer.log_checkpoint({"step": 5, "kind": "state", "name": "state-step0005",
+                               "path": "mint://run/checkpoints/state-step0005"})
+    with RunWriter(runs / "neg-reward") as writer:
+        writer.log_eval({"pass_at_1": 0.5}, step=0)
+        for step, reward in enumerate((-0.25, 0.5), 1):
+            writer.log_metrics({"critic/rewards/mean": reward, "timing_s/train": 1.0}, step=step)
+
+    style = static_text("style.css")
+    assert ".plock" not in style
+
+    script, bundle = cut(export_html(RunStore(runs), tmp_path / "report.html").read_bytes())
+    locked = "#tab=overview&run=sync-skip&step=1"
+    neg_over = "#tab=overview&run=neg-reward&cmp=sync-skip"
+    drawn = render_states(script, bundle, [locked, "#tab=overview&run=sync-skip", neg_over], tmp_path / "node")
+    if drawn is None:
+        return
+    assert drawing_problems(drawn) == []
+    boxes = panels_of(drawn["out"][locked]["page"])
+    box = boxes["learning"]
+    grid_ys = [float(y) for y in re.findall(r'<line class="pgrid"[^>]* y1="(-?[0-9.]+)"', box)]
+    assert min(grid_ys) == 14.0 and max(grid_ys) == 176.0  # grid frames the exact plot area [PT, PH - PB]
+    assert left_ticks(box) == ["0.35", "0.4", "0.45", "0.5", "0.55"]
+    assert all(14.0 <= y <= 176.0 for y in heights(box))
+    # No persistent lock line or click-to-lock handler is emitted on Overview charts; hover crosshair still works.
+    assert "plock" not in drawn["out"][locked]["page"] and 'data-act="lock"' not in drawn["out"][locked]["page"]
+    assert any('class="cross"' in tip for tip in drawn["out"][locked]["tips"])
+    assert "train reward: optimizer steps only · no evaluation logged" in box
+    assert "step 0 baseline" not in box
+    # Negative rewards never escape below the bottom axis line.
+    neg_box = panels_of(drawn["out"][neg_over]["page"])["learning"]
+    assert heights(neg_box) and all(14.0 <= y <= 176.0 for y in heights(neg_box))
+
+
+def test_y_scale_handles_zero_crossings_near_constants_seconds_units_and_tiny_ticks(tmp_path):
+    """Node rendering regression for yScale and tickLabels edge cases:
+    zero-crossing ticks snap to exact '0', near-constant series never collapse to NaN,
+    seconds axes keep one uniform unit, and tiny sub-1e-3 ticks never repeat labels."""
+    runs = tmp_path / "runs"
+    cases = {
+        "zero-cross-a": [-0.25, 0.05],
+        "zero-cross-b": [-0.55, 0.15],
+        "near-const-1": [1.0, 1.000000000003],
+        "near-const-1e6": [1e6, 1e6 + 2e-6],
+        "near-const-float": [4.716207981110667, 4.716207981108566, 4.716207981105527],
+        "tiny-2p5": [1e-4, 2e-4],
+    }
+    for name, rewards in cases.items():
+        with RunWriter(runs / name) as writer:
+            for step, reward in enumerate(rewards, 1):
+                writer.log_metrics({"critic/rewards/mean": reward, "timing_s/train": 1.0}, step=step)
+    for name, total_s in (("secs-115", 115.0), ("secs-240", 240.0), ("secs-6500", 6500.0)):
+        with RunWriter(runs / name) as writer:
+            writer.log_metrics({"timing_s/rollout": total_s, "timing_s/step": total_s}, step=1)
+
+    script, bundle = cut(export_html(RunStore(runs), tmp_path / "report.html").read_bytes())
+    states = {name: f"#tab=overview&run={name}" for name in (*cases, "secs-115", "secs-240", "secs-6500")}
+    drawn = render_states(script, bundle, list(states.values()), tmp_path / "node")
+    if drawn is None:
+        return
+    assert drawing_problems(drawn) == []
+    assert [state for state, parts in drawn["out"].items()
+            if any(BROKEN_NUMBER.search(text) for text in (parts["page"], *parts["tips"]))] == []
+
+    # P1-1: cross-zero ticks snap exact zero with no floating-point residual like 6e-17 / 1e-16.
+    for name in ("zero-cross-a", "zero-cross-b"):
+        box = panels_of(drawn["out"][states[name]]["page"])["learning"]
+        ticks = left_ticks(box)
+        assert "0" in ticks and all("e-1" not in t for t in ticks), (name, ticks)
+        assert heights(box) and all(14.0 <= y <= 176.0 for y in heights(box))
+
+    # P1-2: near-constant series expand cleanly with finite, in-bounds coordinates and distinct labels.
+    for name in ("near-const-1", "near-const-1e6", "near-const-float"):
+        box = panels_of(drawn["out"][states[name]]["page"])["learning"]
+        ticks = left_ticks(box)
+        assert len(ticks) >= 2 and len(set(ticks)) == len(ticks), (name, ticks)
+        assert heights(box) and all(14.0 <= y <= 176.0 for y in heights(box))
+
+    # P2-1: seconds axes keep one uniform unit across every tick (never mixing s/m or m/h).
+    for name, expected_unit in (("secs-115", "m"), ("secs-240", "m"), ("secs-6500", "h")):
+        box = panels_of(drawn["out"][states[name]]["page"])["timing"]
+        ticks = left_ticks(box)
+        assert len(ticks) >= 2 and {t[-1] for t in ticks} == {expected_unit}, (name, ticks)
+
+    # P2-2: sub-1e-3 ticks with 2.5 subdivision promote precision to eliminate duplicate labels.
+    tiny_box = panels_of(drawn["out"][states["tiny-2p5"]]["page"])["learning"]
+    tiny_ticks = left_ticks(tiny_box)
+    assert len(tiny_ticks) >= 3 and len(set(tiny_ticks)) == len(tiny_ticks), tiny_ticks
 
 
 def test_render_html_refuses_assets_it_cannot_inline(monkeypatch):

@@ -41,9 +41,18 @@
   const S = {
     runs: [], run: null, cmp: [], tab: "overview", step: null, sel: null, seg: 0, mode: "weight", group: false,
     snap: bare(), index: bare(), trace: bare(), detail: bare(), audit: bare(), colors: bare(), charts: bare(),
-    panels: bare(),
+    panels: bare(), details: bare(), view: null, pendingRender: false, blurred: null,
     f: noFilter(), metricFilter: "", gantt: "step", ema: false, explorer: false, pins: [],
     auto: true, countdown: REFRESH_S, lastOk: null, error: null, busy: false, token: null,
+  };
+  const detailKey = (k) => txt`${S.run ?? ""}:${k}`;
+  const isDetailOpen = (k, fallback = false) => {
+    const storedOpen = own(S.details, detailKey(k));
+    return storedOpen === undefined ? fallback : Boolean(storedOpen);
+  };
+  const isSelectingText = () => {
+    const sel = window.getSelection?.();
+    return Boolean(sel && !sel.isCollapsed && String(sel).length > 0);
   };
 
   // ----- data -----
@@ -65,7 +74,7 @@
 
   const watched = () => [S.run, ...S.cmp].filter(Boolean);
 
-  async function refresh(force) {
+  async function refresh(force, fromAuto = false) {
     if (S.busy) return;
     S.busy = true;
     let changed = Boolean(force);
@@ -108,7 +117,7 @@
       S.busy = false;
     }
     S.countdown = REFRESH_S;
-    if (changed) render();
+    if (changed) render(fromAuto);
     else chrome();
   }
 
@@ -184,7 +193,8 @@
     }
     if (S.group && S.tab === "trajectories") p.set("group", "1");
     try {
-      history.replaceState(null, "", txt`#${p}`);
+      const nextHash = txt`#${p}`;
+      if (location.hash !== nextHash) history.replaceState(null, "", nextHash);
     } catch (error) { /* a sandboxed page may refuse; the view still works */ }
   }
 
@@ -209,18 +219,33 @@
       $("compare-list").innerHTML = list;
       $("compare-list").dataset.html = list;
     }
-    $("tabs").innerHTML = TABS.map(([id, label]) =>
+    const tabsEl = $("tabs");
+    const tabsHtml = TABS.map(([id, label]) =>
       `<a href="#tab=${esc(id)}" data-act="tab" data-tab="${esc(id)}"${id === S.tab ? ' aria-current="page"' : ""}>${esc(label)}</a>`)
       .join("");
+    if (tabsEl.dataset.html !== tabsHtml) {
+      tabsEl.innerHTML = tabsHtml;
+      tabsEl.dataset.html = tabsHtml;
+    }
     const auto = $("auto");
+    const activeRun = S.snap[S.run]?.run || S.runs.find((run) => run.id === S.run);
+    const liveRun = activeRun?.status === "running";
     auto.hidden = $("refresh").hidden = Boolean(BUNDLE);
     auto.setAttribute("aria-pressed", String(S.auto));
-    auto.textContent = S.auto ? txt`Auto ${REFRESH_S} s` : "Auto off";
+    auto.dataset.state = !S.auto ? "paused" : liveRun ? "live" : "auto";
+    auto.textContent = !S.auto ? "Paused" : liveRun ? txt`Live \u00b7 ${REFRESH_S}s` : txt`Auto \u00b7 ${REFRESH_S}s`;
+    auto.title = S.auto ? "Pause automatic refresh" : "Resume automatic refresh and fetch latest snapshot";
+    for (const pill of $("page").querySelectorAll(".auto-toggle")) {
+      pill.className = txt`badge auto-toggle ${S.auto ? "live" : "paused"}`;
+      pill.setAttribute("aria-pressed", String(S.auto));
+      pill.textContent = S.auto ? "Live" : "Paused";
+      pill.title = auto.title;
+    }
     let fresh = "";
     if (BUNDLE) fresh = txt`offline export \u00b7 ${new Date(BUNDLE.exported_at * 1000).toLocaleString("en-GB")}`;
     else if (S.lastOk) {
-      fresh = txt`snapshot ${clock(S.lastOk)}` + (!S.auto ? "" : document.hidden ? " \u00b7 paused"
-        : txt` \u00b7 next ${S.countdown} s`);
+      fresh = txt`snapshot ${clock(S.lastOk)}` + (!S.auto ? " \u00b7 paused" : document.hidden ? " \u00b7 paused"
+        : S.pendingRender ? " \u00b7 selecting" : txt` \u00b7 next ${S.countdown} s`);
     }
     $("fresh").textContent = fresh;
     const theme = document.documentElement.dataset.theme || "auto";
@@ -232,39 +257,93 @@
 
   // ----- render -----
 
-  function render() {
+  function captureFocus(page) {
+    const active = document.activeElement;
+    if (!active || !page.contains?.(active)) return null;
+    if (active.id !== "metric-filter" && !active.dataset?.f) return null;
+    return { id: active.id || "", f: active.dataset?.f || "", start: active.selectionStart, end: active.selectionEnd };
+  }
+
+  function restoreFocus(page, focusSaved) {
+    if (!focusSaved) return;
+    const again = focusSaved.id ? $(focusSaved.id) : page.querySelector?.(txt`[data-f="${focusSaved.f}"]`);
+    if (!again) return;
+    again.focus?.();
+    if (typeof focusSaved.start === "number" && typeof focusSaved.end === "number") {
+      again.setSelectionRange?.(focusSaved.start, focusSaved.end);
+    }
+  }
+
+  function render(fromAuto = false) {
+    if (fromAuto && isSelectingText()) {
+      S.pendingRender = true;
+      chrome();
+      return;
+    }
+    S.pendingRender = false;
     chrome();
     const page = $("page");
-    const open = new Set([...page.querySelectorAll("details[data-k]")].filter((d) => d.open).map((d) => d.dataset.k));
-    const closed = new Set([...page.querySelectorAll("details[data-k]")].filter((d) => !d.open)
-      .map((d) => d.dataset.k));
-    const scroll = {};
-    for (const node of page.querySelectorAll("[data-scroll]")) scroll[node.dataset.scroll] = [node.scrollLeft, node.scrollTop];
     const snap = S.snap[S.run];
+    if (S.view && S.view.run === S.run) {
+      for (const node of page.querySelectorAll("details[data-k]")) {
+        if (node.dataset.k !== "explorer") S.details[detailKey(node.dataset.k)] = Boolean(node.open);
+      }
+    }
+    if (S.runs.length && snap) {
+      if (S.tab === "trajectories" && patchTrajectories(page, snap, fromAuto)) {
+        writeUrl();
+        return;
+      }
+      if (S.tab === "audit" && patchAudit(page, snap, fromAuto)) {
+        writeUrl();
+        return;
+      }
+    }
+    const focus = captureFocus(page);
+    const winX = window.scrollX || 0, winY = window.scrollY || 0;
+    const scroll = {};
+    if (S.view && S.view.run === S.run && S.view.tab === S.tab) {
+      for (const node of page.querySelectorAll("[data-scroll]")) scroll[node.dataset.scroll] = [node.scrollLeft, node.scrollTop];
+    }
     S.charts = bare();
     S.panels = bare();
+    let html = "";
     if (!S.runs.length) {
-      page.innerHTML = `<div class="empty"><h3>No run here yet</h3><p>A run directory holds <code>run.json</code> and ` +
+      html = `<div class="empty"><h3>No run here yet</h3><p>A run directory holds <code>run.json</code> and ` +
         `the JSONL files <code>RunWriter</code> appends to. Point <code>mint-obs --runs-dir</code> at one, or at a ` +
         `directory of them, or try <code>mint-obs --demo</code>.</p></div>`;
+      S.view = null;
     } else if (!snap) {
-      page.innerHTML = `<div class="empty">Reading ${esc(S.run)}\u2026</div>`;
+      html = `<div class="empty">Reading ${esc(S.run)}\u2026</div>`;
+      S.view = null;
     } else {
-      page.innerHTML = S.tab === "trajectories" ? trajectories(snap) : S.tab === "audit" ? audit(snap)
+      html = S.tab === "trajectories" ? trajectories(snap) : S.tab === "audit" ? audit(snap)
         : S.tab === "timeline" ? timelineTab(snap) : overview(snap);
+    }
+    if (fromAuto && S.view && S.view.tab === S.tab && S.view.run === S.run && S.view.html === html) {
+      writeUrl();
+      return;
+    }
+    page.innerHTML = html;
+    if (S.runs.length && snap && S.tab !== "trajectories" && S.tab !== "audit") {
+      S.view = { tab: S.tab, run: S.run, html };
     }
     for (const node of page.querySelectorAll("details[data-k]")) {
       if (node.dataset.k === "explorer") continue;  // drawn open or closed from S.explorer
-      if (open.has(node.dataset.k)) node.open = true;
-      else if (closed.has(node.dataset.k)) node.open = false;
+      const storedOpen = own(S.details, detailKey(node.dataset.k));
+      if (storedOpen !== undefined) node.open = Boolean(storedOpen);
     }
     for (const node of page.querySelectorAll("[data-scroll]")) {
       const at = scroll[node.dataset.scroll];
       if (at) [node.scrollLeft, node.scrollTop] = at;
       else if (node.dataset.scroll === "steps") node.scrollLeft = node.scrollWidth;
     }
-    page.querySelector(".tlist [aria-current='true']")?.scrollIntoView?.({ block: "nearest" });
-    if (!scroll.cols) page.querySelector(".traj.sel")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    if (fromAuto) window.scrollTo?.(winX, winY);
+    else {
+      page.querySelector(".tlist [aria-current='true']")?.scrollIntoView?.({ block: "nearest" });
+      if (!scroll.cols) page.querySelector(".traj.sel")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+    }
+    restoreFocus(page, focus);
     writeUrl();
   }
 
@@ -305,7 +384,11 @@
         `\u00b7 ${esc(k.no_verdict)} no verdict</span>` : "") +
       (tokens != null ? `<span><b>${k.generated_tokens != null ? "sampled tokens" : "tokens"}</b> ${compact(tokens)}</span>` : "") +
       (k.policy_version != null ? `<span><b>policy</b> v${esc(k.policy_version)}</span>` : "");
-    return `<div class="runhead"><h1>${esc(run.id)}</h1>${statusBadge(run.status, run.status_detail)}` +
+    const liveToggle = !BUNDLE && run.status === "running"
+      ? `<button class="badge auto-toggle ${S.auto ? "live" : "paused"}" data-act="auto" aria-pressed="${S.auto ? "true" : "false"}" ` +
+        `title="${S.auto ? "Pause automatic refresh" : "Resume automatic refresh and fetch latest snapshot"}">${S.auto ? "Live" : "Paused"}</button>`
+      : "";
+    return `<div class="runhead"><h1>${esc(run.id)}</h1>${statusBadge(run.status, run.status_detail)}${liveToggle}` +
       `${copyButton(run.id, "copy run id")}</div><div class="meta">${facts}${meta}${session}</div>` +
       (run.error ? `<div id="run-error" class="break">${esc(run.error)}</div>` : "");
   }
@@ -337,7 +420,7 @@
       `title="Draw the exponential moving average; the logged points stay as a faint line">EMA smoothing</button>` +
       `<div class="grow"></div><span class="lockbox${locked ? " on" : ""}">` +
       `${at == null ? `<span class="small">no step logged yet</span>` : locked ? `<b>Step ${esc(at)}</b> locked`
-        : `<span class="small">latest</span> <b>step ${esc(at)}</b> <span class="small">\u00b7 click a chart to lock a step</span>`}` +
+        : `<span class="small">latest</span> <b>step ${esc(at)}</b>`}` +
       `${jump}${locked ? `<button class="btn mini" data-act="latest">Unlock</button>` : ""}</span></div>`;
   }
 
@@ -380,29 +463,73 @@
 
   // ----- overview: one panel -----
 
+  const secPer = (hi) => hi >= 7200 ? 3600 : hi >= 120 ? 60 : 1;
+  const snapZero = (v, step) => Math.abs(v) < step * 1e-9 ? 0 : Number(v.toPrecision(12));
+
+  function tickStep(lo, hi, count) {
+    const span = hi - lo || Math.abs(hi) || 1;
+    const raw = span / count, pow = 10 ** Math.floor(Math.log10(raw));
+    return [1, 2, 2.5, 5, 10].map((m) => m * pow).find((m) => m >= raw) || 10 * pow;
+  }
+
   function yScale(axis, values) {
     const fixedLo = isNum(axis.min), fixedHi = isNum(axis.max);
-    let lo = fixedLo ? axis.min : values.length ? Math.min(...values) : 0;
+    let lo = Math.min(fixedLo ? axis.min : Infinity, ...values);
     let hi = Math.max(fixedHi ? axis.max : -Infinity, ...values);
+    if (!Number.isFinite(lo)) lo = 0;
     if (!Number.isFinite(hi)) hi = lo + 1;
-    if (hi <= lo) {
+    const rawLo = lo, rawHi = hi;
+    const mag = Math.max(Math.abs(lo), Math.abs(hi));
+    if (hi <= lo || (mag > 0 && hi - lo <= 1e-9 * mag)) {
       const pad = Math.abs(lo) * 0.1 || 0.5;
-      [lo, hi] = [fixedLo ? lo : lo - pad, hi + pad];
-    } else {
-      const pad = (hi - lo) * 0.07;
-      if (!fixedLo) lo -= pad;
-      if (!fixedHi || hi > axis.max) hi += pad;
+      [lo, hi] = [fixedLo && lo <= axis.min ? lo : lo - pad, hi + pad];
     }
-    return { lo, hi, Y: (v) => PT + (1 - (v - lo) / (hi - lo)) * (PH - PT - PB) };
+    let per = axis.unit !== "secs" ? 1 : secPer(hi);
+    let step = tickStep(lo / per, hi / per, 4) * per;
+    lo = snapZero(Math.floor(lo / step + 1e-9) * step, step);
+    hi = snapZero(Math.ceil(hi / step - 1e-9) * step, step);
+    if (axis.unit === "secs" && secPer(hi) !== per) {
+      per = secPer(hi);
+      step = tickStep(rawLo / per, Math.max(rawHi, hi) / per, 4) * per;
+      lo = snapZero(Math.floor(rawLo / step + 1e-9) * step, step);
+      hi = snapZero(Math.ceil(rawHi / step - 1e-9) * step, step);
+    }
+    if (lo > rawLo) lo = snapZero(lo - step, step);
+    if (hi < rawHi) hi = snapZero(hi + step, step);
+    if (!(hi > lo) || !Number.isFinite(hi - lo)) {
+      const bump = Math.max(step, Math.abs(rawLo) * 1e-6, 1e-9);
+      lo = rawLo - bump;
+      hi = rawHi + bump;
+      step = (hi - lo) / 4;
+    }
+    const count = Math.round((hi - lo) / step);
+    const stops = count >= 1 && count <= 10
+      ? Array.from({ length: count + 1 }, (_, i) => snapZero(lo + i * step, step))
+      : ticksOf(lo, hi, axis.unit, per);
+    const span = hi - lo;
+    const Y = (v) => {
+      const t = Math.min(Math.max((v - lo) / span, 0), 1);
+      return PT + (1 - t) * (PH - PT - PB);
+    };
+    return { lo, hi, per, ticks: stops, Y };
   }
 
   // Where an axis draws its lines. Seconds are cut in whole minutes or hours once they are read as such.
-  function ticksOf(lo, hi, unit) {
-    const per = unit !== "secs" ? 1 : hi >= 7200 ? 3600 : hi >= 120 ? 60 : 1;
-    return ticksFor(lo / per, hi / per, 4).map((v) => v * per);
+  function ticksOf(lo, hi, unit, per = unit !== "secs" ? 1 : secPer(hi)) {
+    const step = tickStep(lo / per, hi / per, 4) * per;
+    return ticksFor(lo / per, hi / per, 4).map((v) => snapZero(v * per, step));
   }
-  const tickLabel = (v, unit) => unit === "pct" ? txt`${Math.round(v * 100)}%` : unit !== "secs" ? axisLabel(v)
-    : v >= 7200 ? txt`${axisLabel(v / 3600)}h` : v >= 120 ? txt`${axisLabel(v / 60)}m` : txt`${axisLabel(v)}s`;
+  const tickLabel = (v, unit, per = 1, prec = 3) => unit === "pct"
+    ? (prec > 3 ? txt`${Number((v * 100).toPrecision(prec))}%` : txt`${Math.round(v * 100)}%`)
+    : unit !== "secs" ? axisLabel(v, prec)
+    : per === 3600 ? txt`${axisLabel(v / 3600, prec)}h` : per === 60 ? txt`${axisLabel(v / 60, prec)}m` : txt`${axisLabel(v, prec)}s`;
+  function tickLabels(stops, unit, per = 1) {
+    for (let prec = 3; prec <= 13; prec += 1) {
+      const out = stops.map((v) => tickLabel(v, unit, per, prec));
+      if (new Set(out).size === out.length) return out;
+    }
+    return stops.map((v) => tickLabel(v, unit, per, 14));
+  }
 
   function panelBox(panel, ctx) {
     const series = arr(panel.series).filter(isObj);
@@ -423,6 +550,23 @@
     return `<section class="panel">${head}${figure}${note}</section>`;
   }
 
+  // Per-step stacked bar totals and per-series y values for plotSvg's scale.
+  function stackTotals(series) {
+    const sums = new Map();
+    for (const line of series) {
+      for (const [step, value] of pts(line.points)) {
+        if (value > 0) sums.set(step, (sums.get(step) || 0) + value);
+      }
+    }
+    return [...sums.values()];
+  }
+
+  function lineValues(line) {
+    const raw = pts(line.points), smooth = pts(line.smooth);
+    const shown = S.ema && raw.length > 2 && smooth.length === raw.length ? [...raw, ...smooth] : raw;
+    return shown.map((p) => p[1]);
+  }
+
   // Lines on one or two value axes, or one stacked bar per step. The x axis is the step, shared by every panel.
   function plotSvg(panel, series, others, ctx) {
     const stacked = panel.kind === "stack";
@@ -435,10 +579,10 @@
     const hasRight = isObj(axes.right);
     const twinOf = (line) => series.find((mine) => mine.key === line.key) || line;
     const onRight = (line) => hasRight && right(twinOf(line));
-    const valuesOn = (side) => stacked ? [] : [
-      ...series.filter((line) => onRight(line) === side).flatMap((line) => pts(line.points).map((p) => p[1])),
+    const valuesOn = (side) => stacked ? (side ? [] : stackTotals(series)) : [
+      ...series.filter((line) => onRight(line) === side).flatMap(lineValues),
       ...others.flatMap((other) => arr(other.panel.series).filter((line) => isObj(line) && onRight(line) === side)
-        .flatMap((line) => pts(line.points).map((p) => p[1]))),
+        .flatMap(lineValues)),
       ...refs.filter((ref) => (hasRight && right(ref)) === side).map((ref) => ref.value)];
     const leftScale = yScale(isObj(axes.left) ? axes.left : {}, valuesOn(false));
     const rightScale = hasRight ? yScale(axes.right, valuesOn(true)) : null;
@@ -446,11 +590,13 @@
     const X = (v) => PL + (v - ctx.x0) / (ctx.x1 - ctx.x0) * (PW - PL - PR);
     const path = (points, Y) => points.map((p, i) => `${i ? "L" : "M"}${X(p[0]).toFixed(1)},${Y(p[1]).toFixed(1)}`).join("");
     const leftUnit = isObj(axes.left) ? axes.left.unit : "num";
-    const grid = ticksOf(leftScale.lo, leftScale.hi, leftUnit).map((v) =>
+    const leftLabels = tickLabels(leftScale.ticks, leftUnit, leftScale.per);
+    const rightLabels = rightScale ? tickLabels(rightScale.ticks, axes.right.unit, rightScale.per) : [];
+    const grid = leftScale.ticks.map((v, i) =>
       `<line class="pgrid" x1="${PL}" x2="${PW - PR}" y1="${leftScale.Y(v).toFixed(1)}" y2="${leftScale.Y(v).toFixed(1)}"/>` +
-      `<text class="paxis" x="${PL - 6}" y="${(leftScale.Y(v) + 3.5).toFixed(1)}" text-anchor="end">${esc(tickLabel(v, leftUnit))}</text>`).join("") +
-      (rightScale ? ticksOf(rightScale.lo, rightScale.hi, axes.right.unit).map((v) =>
-        `<text class="paxis" x="${PW - PR + 6}" y="${(rightScale.Y(v) + 3.5).toFixed(1)}">${esc(tickLabel(v, axes.right.unit))}</text>`).join("") : "");
+      `<text class="paxis" x="${PL - 6}" y="${(leftScale.Y(v) + 3.5).toFixed(1)}" text-anchor="end">${esc(leftLabels[i])}</text>`).join("") +
+      (rightScale ? rightScale.ticks.map((v, i) =>
+        `<text class="paxis" x="${PW - PR + 6}" y="${(rightScale.Y(v) + 3.5).toFixed(1)}">${esc(rightLabels[i])}</text>`).join("") : "");
     const first = ctx.steps[0], last = ctx.steps[ctx.steps.length - 1];
     const ticked = ctx.steps.length <= 8 ? ctx.steps
       : ticksFor(first, last, 7).filter((v) => Number.isInteger(v) && v >= first && v <= last);
@@ -490,8 +636,9 @@
         const smoothed = S.ema && raw.length > 2 && smooth.length === raw.length;
         if (raw.length === 1) {  // one point is a dot with its value written next to it, never an empty canvas
           const x = X(raw[0][0]), y = Y(raw[0][1]);
+          const ty = y < PT + 14 ? y + 16 : y > PH - PB - 20 ? y - 9 : y + (at % 2 ? 17 : -9);
           marks.push(`<circle class="pdot c${tone(line.color)}" cx="${x.toFixed(1)}" cy="${y.toFixed(1)}" r="5"/>` +
-            `<text class="pval" x="${x.toFixed(1)}" y="${(y + (at % 2 ? 17 : -9)).toFixed(1)}" text-anchor="middle">${fmt(raw[0][1], line.unit)}</text>`);
+            `<text class="pval" x="${x.toFixed(1)}" y="${ty.toFixed(1)}" text-anchor="middle">${fmt(raw[0][1], line.unit)}</text>`);
           return;
         }
         if (smoothed) marks.push(`<path class="pline faint c${tone(line.color)}" d="${path(raw, Y)}"/>`);
@@ -506,11 +653,9 @@
       return `<line class="pref ${level(ref.level)}" x1="${PL}" x2="${PW - PR}" y1="${y.toFixed(1)}" y2="${y.toFixed(1)}"/>` +
         `<text class="preflabel ${level(ref.level)}" x="${PW - PR - 4}" y="${(y - 3).toFixed(1)}" text-anchor="end">${esc(ref.label)}</text>`;
     }).join("");
-    const locked = isNum(S.step) && S.step >= first && S.step <= last
-      ? `<line class="plock" x1="${X(S.step).toFixed(1)}" x2="${X(S.step).toFixed(1)}" y1="${PT}" y2="${PH - PB}"/>` : "";
     S.panels[String(panel.key)] = { panel, series, others, ctx, scaleOf };
-    return `<svg viewBox="0 0 ${PW} ${PH}" data-panel="${esc(panel.key)}" data-act="lock" role="img" ` +
-      `aria-label="${esc(panel.title)} by step">${grid}${stepAxis}${limits}${marks.join("")}${locked}<g class="hover"></g></svg>`;
+    return `<svg viewBox="0 0 ${PW} ${PH}" data-panel="${esc(panel.key)}" role="img" ` +
+      `aria-label="${esc(panel.title)} by step">${grid}${stepAxis}${limits}${marks.join("")}<g class="hover"></g></svg>`;
   }
 
   // The point of another run's series with the same key: at `step` when it has one, else its newest.
@@ -544,10 +689,13 @@
         `data-tip="${esc(txt`${row.line.label}\nstep ${row.point[0]}: ${fmt(value, row.line.unit)}`)}"/>` +
         `<text class="pval" x="${(X(Math.max(value, 0)) + 6).toFixed(1)}" y="${(top + thick / 2 + 4).toFixed(1)}">${fmt(value, row.line.unit)}</text>${rival}`;
     }).join("");
-    const scale = ticksOf(lo, hi, axis.unit).map((v) => `<line class="pgrid" x1="${X(v).toFixed(1)}" x2="${X(v).toFixed(1)}" y1="${PT}" y2="${PH - PB}"/>` +
-      `<text class="paxis" x="${X(v).toFixed(1)}" y="${PH - 7}" text-anchor="middle">${esc(tickLabel(v, axis.unit))}</text>`).join("");
+    const barPer = axis.unit !== "secs" ? 1 : secPer(hi);
+    const barTicks = ticksOf(lo, hi, axis.unit, barPer);
+    const barLabels = tickLabels(barTicks, axis.unit, barPer);
+    const scale = barTicks.map((v, i) => `<line class="pgrid" x1="${X(v).toFixed(1)}" x2="${X(v).toFixed(1)}" y1="${PT}" y2="${PH - PB}"/>` +
+      `<text class="paxis" x="${X(v).toFixed(1)}" y="${PH - 7}" text-anchor="middle">${esc(barLabels[i])}</text>`).join("");
     S.panels[String(panel.key)] = { panel, series, others, bars: true };
-    return `<svg viewBox="0 0 ${PW} ${PH}" data-panel="${esc(panel.key)}" data-act="lock" data-step="${esc(step)}" role="img" ` +
+    return `<svg viewBox="0 0 ${PW} ${PH}" data-panel="${esc(panel.key)}" data-step="${esc(step)}" role="img" ` +
       `aria-label="${esc(panel.title)} at step ${esc(step)}">${scale}${bars}</svg>`;
   }
 
@@ -592,7 +740,7 @@
       const point = at(tip.points);
       return point ? `<span class="k">${esc(tip.label)}</span>  ${fmt(point[1], tip.unit)}` : "";
     }).filter(Boolean).join("\n");
-    return `<b>${esc(model.panel.title)}</b>  <span class="k">step</span> ${esc(step)}${S.step === step ? ` <span class="k">(locked)</span>` : ""}\n` +
+    return `<b>${esc(model.panel.title)}</b>  <span class="k">step</span> ${esc(step)}\n` +
       `${rowsOf ? rowsOf : `<span class="k">nothing logged at this step</span>`}${asides ? `\n${asides}` : ""}`;
   }
 
@@ -781,15 +929,15 @@
   // ----- small charts: one metric each, for the pinned grid and the explorer -----
 
   function ticksFor(lo, hi, count) {
-    const span = hi - lo || Math.abs(hi) || 1;
-    const raw = span / count, pow = 10 ** Math.floor(Math.log10(raw));
-    const stepSize = [1, 2, 2.5, 5, 10].map((m) => m * pow).find((m) => m >= raw);
+    const stepSize = tickStep(lo, hi, count);
     const out = [];
-    for (let v = Math.ceil(lo / stepSize) * stepSize; v <= hi + stepSize * 1e-9; v += stepSize) out.push(Number(v.toPrecision(12)));
+    for (let v = Math.ceil(lo / stepSize - 1e-9) * stepSize; v <= hi + stepSize * 1e-9; v += stepSize) {
+      out.push(snapZero(v, stepSize));
+    }
     return out;
   }
-  const axisLabel = (v) => Math.abs(v) >= 1e4 ? `${Number((v / 1e3).toPrecision(3))}k` : Math.abs(v) < 1e-3 && v !== 0
-    ? v.toExponential(0) : String(Number(v.toPrecision(3)));
+  const axisLabel = (v, prec = 3) => Math.abs(v) >= 1e4 ? `${Number((v / 1e3).toPrecision(prec))}k`
+    : Math.abs(v) < 1e-3 && v !== 0 ? v.toExponential(prec - 3) : String(Number(v.toPrecision(prec)));
 
   function chart(name, lines) {
     const W = 320, H = 150, L = 44, R = 10, T = 8, B = 22;
@@ -837,7 +985,7 @@
         const lines = metricLines(name);
         return lines.length ? chart(name, lines) : "";
       }).join("");
-      return `<details class="group" open data-k="group:${esc(title)}"><summary>${esc(title)} <span class="count">${esc(names.length)}</span>` +
+      return `<details class="group"${isDetailOpen(txt`group:${title}`, true) ? " open" : ""} data-k="group:${esc(title)}"><summary>${esc(title)} <span class="count">${esc(names.length)}</span>` +
         `</summary><div class="charts">${cards}</div></details>`;
     }).join("");
     const toolbar = `<div class="toolbar"><input type="search" id="metric-filter" placeholder="Search metrics or groups" ` +
@@ -879,45 +1027,177 @@
       && (!tag || Object.entries(isObj(r.tags) ? r.tags : {}).some(([key, value]) => txt`${key}=${value}`.toLowerCase().includes(tag))));
   }
 
-  function trajectories(snap) {
-    const index = S.index[S.run];
-    if (!index) return `<div class="empty">Reading the rollouts\u2026</div>`;
-    if (!index.rollouts.length) {
-      return `<div class="empty"><h3>No trajectories in this run</h3><p>Nothing was written to <code>rollouts.jsonl</code>. ` +
-        `A recipe logs one row per episode with <code>writer.log_rollout(rollout_row(trajectory, step=step))</code> ` +
-        `from <code>mint_cookbook.obs.records</code>. SFT and DPO runs usually have none.</p></div>`;
-    }
-    const rows = filtered(index.rollouts);
-    const f = S.f;
-    const steps = [...new Set(index.rollouts.map((r) => r.step))].sort((a, b) => a - b);
-    if (f.step !== "" && !steps.some((s) => String(s) === f.step)) steps.push(f.step);  // a drill-down to a step with no rollout
-    const option = (value, label, current) => `<option value="${esc(value)}"${String(current) === String(value) ? " selected" : ""}>${esc(label)}</option>`;
-    const bar = `<div class="filters">` +
-      `<span class="select"><select data-f="step" aria-label="Step">${option("", "All steps", f.step)}${steps.map((s) => option(s, txt`Step ${s}`, f.step)).join("")}</select></span>` +
-      `<span class="select"><select data-f="status" aria-label="Outcome">${option("", "Any outcome", f.status)}${option("verdict", "verdict", f.status)}` +
-      `${option("no_verdict", "no_verdict", f.status)}${option("infra_failure", "infra_failure", f.status)}</select></span>` +
-      `<span class="select"><select data-f="reward" aria-label="Reward">${option("", "Any reward", f.reward)}${option("pos", "reward > 0", f.reward)}` +
-      `${option("zero", "reward \u2264 0", f.reward)}${option("none", "no reward", f.reward)}</select></span>` +
-      `<span class="select"><select data-f="flag" aria-label="Flag">${option("", "Any flag", f.flag)}` +
-      `${FLAGS.map(([id, label]) => option(id, label, f.flag)).join("")}</select></span>` +
-      `<input type="text" data-f="task" placeholder="task / prompt id" value="${esc(f.task)}" aria-label="Task or prompt id" />` +
-      `<input type="text" data-f="tag" placeholder="tag, e.g. kind=agentic" value="${esc(f.tag)}" aria-label="Tag" />` +
-      `<label><input type="checkbox" data-f="breaks"${f.breaks ? " checked" : ""} /> multi-segment TITO only</label>` +
-      `<label><input type="checkbox" data-f="group"${S.group ? " checked" : ""} /> compare the whole group</label>` +
-      `<div class="grow"></div><span class="small">${esc(rows.length)} of ${esc(index.rollouts.length)}</span>` +
-      `<button class="btn mini" data-act="clear">Clear</button></div>`;
-    if (S.sel == null || !index.rollouts[S.sel]) S.sel = rows.length ? rows[rows.length - 1].i : null;
-    const shown = rows.slice(-LIST_LIMIT).reverse();
-    const list = shown.map((r) => `<button class="trow" data-act="select" data-i="${esc(r.i)}" aria-current="${r.i === S.sel}">` +
+  const optionHtml = (value, label, current) => `<option value="${esc(value)}"${String(current) === String(value) ? " selected" : ""}>${esc(label)}</option>`;
+  const stepOptionsHtml = (steps, current) => `${optionHtml("", "All steps", current)}${steps.map((s) => optionHtml(s, txt`Step ${s}`, current)).join("")}`;
+  const rolloutListHtml = (shown) => shown.length
+    ? shown.map((r) => `<button class="trow" data-act="select" data-i="${esc(r.i)}" aria-current="${r.i === S.sel}">` +
       `${cellHtml(r.cell)}<span><span class="id">${esc(r.rollout_id ?? txt`row ${r.i}`)}</span><span class="sub2"><span>S${esc(r.step ?? "?")}</span>` +
       `<span>${num(r.response_tokens)} tok</span>${version(r.min_policy_version, r.max_policy_version) ? `<span>${version(r.min_policy_version, r.max_policy_version)}</span>` : ""}` +
       `${r.num_segments > 1 ? `<span class="flag gold">${esc(r.num_segments)} segments</span>` : ""}` +
       `${r.truncated ? `<span class="flag red">truncated</span>` : ""}${r.thinking_closed === false ? `<span class="flag red">think open</span>` : ""}` +
       `${arr(r.audit).length ? `<span class="flag blue">audit</span>` : ""}</span></span>` +
-      `<span class="rw">${r.reward != null ? num(r.reward) : esc(r.status)}</span></button>`).join("");
-    const more = rows.length > LIST_LIMIT ? `<p class="small">Showing the latest ${LIST_LIMIT}; narrow the filters to see older ones.</p>` : "";
-    return `${bar}<div class="two"><div><div class="tlist" data-scroll="tlist">${list || `<div class="empty">No rollout matches.</div>`}</div>${more}</div>` +
-      `<div class="detail">${detailPane(index)}</div></div>`;
+      `<span class="rw">${r.reward != null ? num(r.reward) : esc(r.status)}</span></button>`).join("")
+    : `<div class="empty">No rollout matches.</div>`;
+  const trajMoreHtml = (total) => total > LIST_LIMIT
+    ? `<p class="small">Showing the latest ${LIST_LIMIT}; narrow the filters to see older ones.</p>` : "";
+
+  function rolloutDetailSig(index) {
+    const light = index.rollouts[S.sel];
+    if (!light) return txt`${S.run}:none`;
+    const members = S.group ? index.rollouts.filter((r) => r.step === light.step && r.group_id === light.group_id) : [light];
+    return JSON.stringify([S.run, S.sel, S.group, members.map((r) => {
+      const key = txt`${S.run}:${r.i}`;
+      const row = own(S.detail, key);
+      const state = row === undefined ? "u" : row === null ? "p" : row.missing ? txt`m:${row.missing}` : "d";
+      return [r.i, r.step, r.status, r.reward, r.response_tokens, r.num_segments, arr(r.audit).join(","), state];
+    })]);
+  }
+
+  function rolloutListSig(shown) {
+    return JSON.stringify([S.sel, shown.map((r) => [r.i, r.cell, r.reward, r.status, arr(r.audit).length])]);
+  }
+
+  function trajSnapshot(index) {
+    const rows = filtered(index.rollouts);
+    const f = S.f;
+    const steps = [...new Set(index.rollouts.map((r) => r.step))].sort((a, b) => a - b);
+    if (f.step !== "" && !steps.some((s) => String(s) === f.step)) steps.push(f.step);  // a drill-down to a step with no rollout
+    // Pin the currently viewed rollout whenever it still exists: newer steps never steal the reader's selection.
+    if (S.sel == null || !index.rollouts[S.sel]) S.sel = rows.length ? rows[rows.length - 1].i : null;
+    const shown = rows.slice(-LIST_LIMIT).reverse();
+    return {
+      rows, f, steps, shown,
+      stepsSig: JSON.stringify([steps, f.step]),
+      listSig: rolloutListSig(shown),
+      detailSig: rolloutDetailSig(index),
+      moreSig: rows.length > LIST_LIMIT ? 1 : 0,
+      countText: txt`${rows.length} of ${index.rollouts.length}`,
+    };
+  }
+
+  function insertOption(selectEl, value, label, beforeEl = null) {
+    const optionEl = document.createElement("option");
+    optionEl.value = value;
+    optionEl.textContent = label;
+    if (beforeEl && typeof selectEl.insertBefore === "function") selectEl.insertBefore(optionEl, beforeEl);
+    else selectEl.append(optionEl);
+  }
+
+  function patchTrajectories(page, snap, fromAuto) {
+    const root = page.querySelector?.('[data-view="trajectories"]');
+    const index = S.index[S.run];
+    if (!root || !index || !index.rollouts.length || !S.view || S.view.tab !== "trajectories" || S.view.run !== S.run) {
+      return false;
+    }
+    const prev = S.view;
+    const prevSel = prev.sel;
+    const state = trajSnapshot(index);
+    const stepSelect = root.querySelector('[data-f="step"]');
+    if (stepSelect && state.stepsSig !== prev.stepsSig) {
+      const focusedStep = fromAuto && document.activeElement === stepSelect && S.blurred !== stepSelect;
+      if (!focusedStep) {
+        stepSelect.innerHTML = stepOptionsHtml(state.steps, state.f.step);
+        stepSelect.value = state.f.step;
+        prev.stepsSig = state.stepsSig;
+        prev.staleSelect = false;
+      } else {
+        const haveSteps = new Set(Array.from(stepSelect.children || [], (o) => o.value));
+        for (const s of state.steps) {
+          const val = String(s);
+          if (!haveSteps.has(val)) { insertOption(stepSelect, val, txt`Step ${s}`); haveSteps.add(val); }
+        }
+        stepSelect.value = state.f.step;
+        const expectedSteps = ["", ...state.steps.map(String)];
+        const actualSteps = Array.from(stepSelect.children || [], (o) => o.value);
+        if (actualSteps.length === expectedSteps.length && actualSteps.every((v, idx) => v === expectedSteps[idx])) {
+          prev.stepsSig = state.stepsSig;
+          prev.staleSelect = false;
+        } else {
+          prev.staleSelect = true;
+        }
+      }
+    }
+    if (!fromAuto) {
+      for (const name of ["status", "reward", "flag", "task", "tag"]) {
+        const ctrl = root.querySelector(txt`[data-f="${name}"]`);
+        if (ctrl && ctrl.value !== state.f[name]) ctrl.value = state.f[name];
+      }
+      const breaks = root.querySelector('[data-f="breaks"]');
+      if (breaks) breaks.checked = Boolean(state.f.breaks);
+      const grp = root.querySelector('[data-f="group"]');
+      if (grp) grp.checked = Boolean(S.group);
+    }
+    const countEl = root.querySelector('[data-part="t-count"]');
+    if (countEl && countEl.textContent !== state.countText) countEl.textContent = state.countText;
+    const tlistEl = root.querySelector('[data-scroll="tlist"]');
+    if (tlistEl && state.listSig !== prev.listSig) {
+      const top = tlistEl.scrollTop;
+      const prevHeight = tlistEl.scrollHeight || 0;
+      const nextFirst = state.shown.length ? state.shown[0].i : null;
+      tlistEl.innerHTML = rolloutListHtml(state.shown);
+      const nextHeight = tlistEl.scrollHeight || 0;
+      const prepended = fromAuto && top > 0 && nextHeight > prevHeight
+        && prev.firstShown != null && nextFirst !== prev.firstShown;
+      tlistEl.scrollTop = prepended ? top + (nextHeight - prevHeight) : top;
+      if (!fromAuto && S.sel !== prevSel) tlistEl.querySelector("[aria-current='true']")?.scrollIntoView?.({ block: "nearest" });
+      prev.listSig = state.listSig;
+      prev.firstShown = nextFirst;
+    }
+    const moreEl = root.querySelector('[data-part="t-more"]');
+    if (moreEl && state.moreSig !== prev.moreSig) {
+      moreEl.innerHTML = trajMoreHtml(state.rows.length);
+      prev.moreSig = state.moreSig;
+    }
+    const detailEl = root.querySelector('[data-part="t-detail"]');
+    if (detailEl && state.detailSig !== prev.detailSig) {
+      const cols = detailEl.querySelector('[data-scroll="cols"]');
+      const colsAt = cols ? [cols.scrollLeft, cols.scrollTop] : null;
+      const winX = window.scrollX || 0, winY = window.scrollY || 0;
+      detailEl.innerHTML = detailPane(index);
+      const nextCols = detailEl.querySelector('[data-scroll="cols"]');
+      if (nextCols && colsAt) [nextCols.scrollLeft, nextCols.scrollTop] = colsAt;
+      if (fromAuto) window.scrollTo?.(winX, winY);
+      else if (!colsAt) detailEl.querySelector(".traj.sel")?.scrollIntoView?.({ block: "nearest", inline: "nearest" });
+      prev.detailSig = rolloutDetailSig(index);
+    }
+    prev.sel = S.sel;
+    return true;
+  }
+
+  function trajectories(snap) {
+    const index = S.index[S.run];
+    if (!index) { S.view = null; return `<div class="empty">Reading the rollouts\u2026</div>`; }
+    if (!index.rollouts.length) {
+      S.view = null;
+      return `<div class="empty"><h3>No trajectories in this run</h3><p>Nothing was written to <code>rollouts.jsonl</code>. ` +
+        `A recipe logs one row per episode with <code>writer.log_rollout(rollout_row(trajectory, step=step))</code> ` +
+        `from <code>mint_cookbook.obs.records</code>. SFT and DPO runs usually have none.</p></div>`;
+    }
+    const state = trajSnapshot(index);
+    const f = state.f;
+    const bar = `<div class="filters">` +
+      `<span class="select"><select data-f="step" aria-label="Step">${stepOptionsHtml(state.steps, f.step)}</select></span>` +
+      `<span class="select"><select data-f="status" aria-label="Outcome">${optionHtml("", "Any outcome", f.status)}${optionHtml("verdict", "verdict", f.status)}` +
+      `${optionHtml("no_verdict", "no_verdict", f.status)}${optionHtml("infra_failure", "infra_failure", f.status)}</select></span>` +
+      `<span class="select"><select data-f="reward" aria-label="Reward">${optionHtml("", "Any reward", f.reward)}${optionHtml("pos", "reward > 0", f.reward)}` +
+      `${optionHtml("zero", "reward \u2264 0", f.reward)}${optionHtml("none", "no reward", f.reward)}</select></span>` +
+      `<span class="select"><select data-f="flag" aria-label="Flag">${optionHtml("", "Any flag", f.flag)}` +
+      `${FLAGS.map(([id, label]) => optionHtml(id, label, f.flag)).join("")}</select></span>` +
+      `<input type="text" data-f="task" placeholder="task / prompt id" value="${esc(f.task)}" aria-label="Task or prompt id" />` +
+      `<input type="text" data-f="tag" placeholder="tag, e.g. kind=agentic" value="${esc(f.tag)}" aria-label="Tag" />` +
+      `<label><input type="checkbox" data-f="breaks"${f.breaks ? " checked" : ""} /> multi-segment TITO only</label>` +
+      `<label><input type="checkbox" data-f="group"${S.group ? " checked" : ""} /> compare the whole group</label>` +
+      `<div class="grow"></div><span class="small" data-part="t-count">${esc(state.countText)}</span>` +
+      `<button class="btn mini" data-act="clear">Clear</button></div>`;
+    const pane = detailPane(index);
+    S.view = {
+      tab: "trajectories", run: S.run, sel: S.sel,
+      firstShown: state.shown.length ? state.shown[0].i : null,
+      stepsSig: state.stepsSig, listSig: state.listSig, detailSig: rolloutDetailSig(index), moreSig: state.moreSig,
+    };
+    return `<div data-view="trajectories">${bar}<div class="two"><div><div class="tlist" data-scroll="tlist">${rolloutListHtml(state.shown)}</div>` +
+      `<div data-part="t-more">${trajMoreHtml(state.rows.length)}</div></div>` +
+      `<div class="detail" data-part="t-detail">${pane}</div></div></div>`;
   }
 
   function detailPane(index) {
@@ -929,7 +1209,7 @@
       if (!(key in S.detail)) {
         S.detail[key] = null;
         api("rollout", { run: S.run, i: r.i }).then((row) => { S.detail[key] = row; },
-          (error) => { S.detail[key] = { missing: String(error.message || error) }; }).then(render);
+          (error) => { S.detail[key] = { missing: String(error.message || error) }; }).then(() => render());
       }
       return trajectory(r, S.detail[key], r.i === S.sel && members.length > 1);
     }).join("");
@@ -949,8 +1229,9 @@
   function responseHtml(text, key) {
     const parts = splitThinking(text);
     if (parts.thinking == null) return `<div class="text">${esc(text)}</div>`;
+    const dk = txt`${key}:think`;
     return (parts.before.trim() ? `<div class="text">${esc(parts.before)}</div>` : "") +
-      `<details class="fold think" data-k="${esc(key)}:think"><summary>thinking \u00b7 ${esc(parts.thinking.length)} chars \u00b7 ` +
+      `<details class="fold think"${isDetailOpen(dk) ? " open" : ""} data-k="${esc(dk)}"><summary>thinking \u00b7 ${esc(parts.thinking.length)} chars \u00b7 ` +
       `${parts.closed ? "closed" : `<span class="flag red">never closed</span>`}</summary><pre>${esc(parts.thinking.replace(/^\n|\n$/g, ""))}</pre></details>` +
       (parts.answer.trim() ? `<div class="text">${esc(parts.answer.replace(/^\n/, ""))}</div>` : `<div class="small">No visible answer: the response ended inside the reasoning block.</div>`);
   }
@@ -987,7 +1268,8 @@
           `${num(b.shared_tokens)} of the previous segment's ${num(b.previous_tokens)} tokens, so it is trained as its own datum and never joined to it.</div>` : "";
         const turns = arr(seg.turns).filter(isObj).map((turn) => {
           const tk = txt`${key}:s${seg.index}:t${turn.turn}`;
-          const prompt = turn.prompt_text != null ? `<details class="fold" data-k="${esc(tk)}:prompt"><summary>prompt \u00b7 +${num(turn.prompt_tokens)} tokens</summary>` +
+          const pk = txt`${tk}:prompt`;
+          const prompt = turn.prompt_text != null ? `<details class="fold"${isDetailOpen(pk) ? " open" : ""} data-k="${esc(pk)}"><summary>prompt \u00b7 +${num(turn.prompt_tokens)} tokens</summary>` +
             `<pre>${esc(turn.prompt_text)}</pre></details>` : `<div class="small">prompt: +${num(turn.prompt_tokens)} tokens (text not logged)</div>`;
           const answer = turn.response_text != null ? responseHtml(String(turn.response_text), tk)
             : `<div class="small">response: ${num(turn.response_tokens)} tokens (text not logged)</div>`;
@@ -1012,17 +1294,28 @@
 
   // ----- token audit -----
 
-  function audit(snap) {
-    const index = S.index[S.run];
-    if (!index) return `<div class="empty">Reading the rollouts\u2026</div>`;
+  const auditOptionLabel = (r) => txt`S${r.step} \u00b7 ${r.rollout_id} \u00b7 ${r.reward != null ? txt`reward ${num(r.reward)}` : String(r.status ?? "")}${r.num_segments > 1 ? txt` \u00b7 ${r.num_segments} segments` : ""}`;
+  const auditOptionsHtml = (audited) => audited.slice(-LIST_LIMIT).reverse().map((r) =>
+    `<option value="${esc(r.i)}"${r.i === S.sel ? " selected" : ""}>S${esc(r.step)} \u00b7 ${esc(r.rollout_id)} \u00b7 ` +
+    `${r.reward != null ? `reward ${num(r.reward)}` : esc(r.status)}${r.num_segments > 1 ? ` \u00b7 ${esc(r.num_segments)} segments` : ""}</option>`).join("");
+  const auditSegsHtml = (light, segCount) => `<div class="switch">${Array.from({ length: segCount }, (_, s) =>
+    `<button data-act="seg" data-seg="${esc(s)}" aria-pressed="${s === S.seg}"${arr(light.audit).includes(s) ? "" : " disabled"}>Segment ${esc(s + 1)}/${esc(segCount)}</button>`).join("")}</div>`;
+  const auditModesHtml = () => `<div class="switch">${MODES.map(([id, label]) =>
+    `<button data-act="mode" data-mode="${esc(id)}" aria-pressed="${id === S.mode}">${esc(label)}</button>`).join("")}</div>`;
+  const auditStepNoteHtml = (atStep) => S.step == null ? "" : `<span class="small">step ${esc(S.step)} is locked: ` +
+    `${atStep.length ? `${esc(atStep.length)} audited rollout(s) there` : "no token audit was logged for it"}</span>`;
+
+  function auditContent(data) {
+    if (data == null) return `<div class="empty">Reading\u2026</div>`;
+    const row = !isObj(data) || data.missing ? null : arr(data.segments).filter(isObj).find((r) => r.segment_index === S.seg);
+    if (!row) return `<div class="empty">This segment's token audit is ${esc((isObj(data) && data.missing) || "missing")}.</div>`;
+    S.token = row;
+    return auditBody(row);
+  }
+
+  function auditSnapshot(index) {
     const audited = index.rollouts.filter((r) => arr(r.audit).length);
-    if (!audited.length) {
-      return `<div class="empty"><h3>No token-level data in this run</h3><p>The token audit reads <code>token_audit.jsonl</code>, ` +
-        `which this run did not write. It is optional: a recipe adds it with ` +
-        `<code>writer.log_token_audit(token_audit_row(trajectory, segment_idx, step=step, weights=..., trainer_logprobs=...))</code> ` +
-        `from <code>mint_cookbook.obs.records</code>, for the segments it wants to inspect.</p>` +
-        `<p>The Trajectories tab still shows every logged rollout.</p></div>`;
-    }
+    if (!audited.length) return null;
     const atStep = S.step == null ? [] : audited.filter((r) => r.step === S.step);
     if (S.sel == null || !arr(index.rollouts[S.sel]?.audit).length) {
       S.sel = (atStep.length ? atStep : audited).at(-1).i;  // the locked step's newest audited rollout, else the newest
@@ -1034,25 +1327,107 @@
     if (!(key in S.audit)) {
       S.audit[key] = null;
       api("audit", { run: S.run, i: S.sel }).then((data) => { S.audit[key] = data; },
-        (error) => { S.audit[key] = { missing: String(error.message || error) }; }).then(render);
+        (error) => { S.audit[key] = { missing: String(error.message || error) }; }).then(() => render());
     }
     const data = S.audit[key];
-    const picker = `<span class="select"><select id="audit-rollout" aria-label="Rollout">${audited.slice(-LIST_LIMIT).reverse().map((r) =>
-      `<option value="${esc(r.i)}"${r.i === S.sel ? " selected" : ""}>S${esc(r.step)} \u00b7 ${esc(r.rollout_id)} \u00b7 ` +
-      `${r.reward != null ? `reward ${num(r.reward)}` : esc(r.status)}${r.num_segments > 1 ? ` \u00b7 ${esc(r.num_segments)} segments` : ""}</option>`).join("")}</select></span>`;
     const segCount = Math.max(Number(light.num_segments) || 0, ...arr(light.audit).filter(isNum).map((s) => s + 1), 1);
-    const segs = `<div class="switch">${Array.from({ length: segCount }, (_, s) =>
-      `<button data-act="seg" data-seg="${esc(s)}" aria-pressed="${s === S.seg}"${arr(light.audit).includes(s) ? "" : " disabled"}>Segment ${esc(s + 1)}/${segCount}</button>`).join("")}</div>`;
-    const modes = `<div class="switch">${MODES.map(([id, label]) => `<button data-act="mode" data-mode="${esc(id)}" aria-pressed="${id === S.mode}">${esc(label)}</button>`).join("")}</div>`;
-    const stepNote = S.step == null ? "" : `<span class="small">step ${esc(S.step)} is locked: ` +
-      `${atStep.length ? `${esc(atStep.length)} audited rollout(s) there` : "no token audit was logged for it"}</span>`;
-    const bar = `<div class="toolbar">${picker}${segs}${stepNote}<div class="grow"></div>` +
-      `<button class="btn" data-act="open" data-i="${esc(S.sel)}">Open trajectory</button></div><div class="toolbar">${modes}</div>`;
-    if (data == null) return `${bar}<div class="empty">Reading\u2026</div>`;
     const row = !isObj(data) || data.missing ? null : arr(data.segments).filter(isObj).find((r) => r.segment_index === S.seg);
-    if (!row) return `${bar}<div class="empty">This segment's token audit is ${esc((isObj(data) && data.missing) || "missing")}.</div>`;
-    S.token = row;
-    return `${bar}${auditBody(row)}`;
+    const dataState = data == null ? "p" : data.missing ? txt`m:${data.missing}` : row ? txt`d:${arr(row.token_ids).length}` : "x";
+    return {
+      audited, atStep, light, data, segCount,
+      pickerSig: JSON.stringify([S.sel, audited.slice(-LIST_LIMIT).map((r) => r.i)]),
+      segsSig: JSON.stringify([S.sel, S.seg, segCount, arr(light.audit)]),
+      modesSig: S.mode,
+      noteSig: JSON.stringify([S.step, atStep.length]),
+      bodySig: JSON.stringify([S.run, S.sel, S.seg, S.mode, dataState]),
+    };
+  }
+
+  function patchAudit(page, snap, fromAuto) {
+    const root = page.querySelector?.('[data-view="audit"]');
+    const index = S.index[S.run];
+    if (!root || !index || !S.view || S.view.tab !== "audit" || S.view.run !== S.run) return false;
+    const state = auditSnapshot(index);
+    if (!state) return false;
+    const prev = S.view;
+    const rolloutSelect = root.querySelector("#audit-rollout");
+    if (rolloutSelect && state.pickerSig !== prev.pickerSig) {
+      const focusedRollout = fromAuto && document.activeElement === rolloutSelect && S.blurred !== rolloutSelect;
+      if (!focusedRollout) {
+        rolloutSelect.innerHTML = auditOptionsHtml(state.audited);
+        rolloutSelect.value = String(S.sel);
+        prev.pickerSig = state.pickerSig;
+        prev.staleSelect = false;
+      } else {
+        const recentAudited = state.audited.slice(-LIST_LIMIT).reverse();
+        const haveRollouts = new Set(Array.from(rolloutSelect.children || [], (o) => o.value));
+        const firstOption = (rolloutSelect.children && rolloutSelect.children[0]) || null;
+        for (const r of recentAudited) {
+          const val = String(r.i);
+          if (!haveRollouts.has(val)) { insertOption(rolloutSelect, val, auditOptionLabel(r), firstOption); haveRollouts.add(val); }
+        }
+        rolloutSelect.value = String(S.sel);
+        const expectedRollouts = recentAudited.map((r) => String(r.i));
+        const actualRollouts = Array.from(rolloutSelect.children || [], (o) => o.value);
+        if (actualRollouts.length === expectedRollouts.length && actualRollouts.every((v, idx) => v === expectedRollouts[idx])) {
+          prev.pickerSig = state.pickerSig;
+          prev.staleSelect = false;
+        } else {
+          prev.staleSelect = true;
+        }
+      }
+    }
+    const segsEl = root.querySelector('[data-part="a-segs"]');
+    if (segsEl && state.segsSig !== prev.segsSig) {
+      segsEl.innerHTML = auditSegsHtml(state.light, state.segCount);
+      prev.segsSig = state.segsSig;
+    }
+    const noteEl = root.querySelector('[data-part="a-note"]');
+    if (noteEl && state.noteSig !== prev.noteSig) {
+      noteEl.innerHTML = auditStepNoteHtml(state.atStep);
+      prev.noteSig = state.noteSig;
+    }
+    const openBtn = root.querySelector('[data-part="a-open"]');
+    if (openBtn) openBtn.dataset.i = String(S.sel);
+    const modesEl = root.querySelector('[data-part="a-modes"]');
+    if (modesEl && state.modesSig !== prev.modesSig) {
+      modesEl.innerHTML = auditModesHtml();
+      prev.modesSig = state.modesSig;
+    }
+    const bodyEl = root.querySelector('[data-part="a-body"]');
+    if (bodyEl && state.bodySig !== prev.bodySig) {
+      const winX = window.scrollX || 0, winY = window.scrollY || 0;
+      bodyEl.innerHTML = auditContent(state.data);
+      if (fromAuto) window.scrollTo?.(winX, winY);
+      prev.bodySig = state.bodySig;
+    }
+    return true;
+  }
+
+  function audit(snap) {
+    const index = S.index[S.run];
+    if (!index) { S.view = null; return `<div class="empty">Reading the rollouts\u2026</div>`; }
+    const state = auditSnapshot(index);
+    if (!state) {
+      S.view = null;
+      return `<div class="empty"><h3>No token-level data in this run</h3><p>The token audit reads <code>token_audit.jsonl</code>, ` +
+        `which this run did not write. It is optional: a recipe adds it with ` +
+        `<code>writer.log_token_audit(token_audit_row(trajectory, segment_idx, step=step, weights=..., trainer_logprobs=...))</code> ` +
+        `from <code>mint_cookbook.obs.records</code>, for the segments it wants to inspect.</p>` +
+        `<p>The Trajectories tab still shows every logged rollout.</p></div>`;
+    }
+    const picker = `<span class="select"><select id="audit-rollout" aria-label="Rollout">${auditOptionsHtml(state.audited)}</select></span>`;
+    const bar = `<div class="toolbar">${picker}<span data-part="a-segs">${auditSegsHtml(state.light, state.segCount)}</span>` +
+      `<span data-part="a-note">${auditStepNoteHtml(state.atStep)}</span><div class="grow"></div>` +
+      `<button class="btn" data-act="open" data-part="a-open" data-i="${esc(S.sel)}">Open trajectory</button></div>` +
+      `<div class="toolbar" data-part="a-modes">${auditModesHtml()}</div>`;
+    const body = auditContent(state.data);
+    S.view = {
+      tab: "audit", run: S.run,
+      pickerSig: state.pickerSig, segsSig: state.segsSig, modesSig: state.modesSig,
+      noteSig: state.noteSig, bodySig: state.bodySig,
+    };
+    return `<div data-view="audit">${bar}<div data-part="a-body">${body}</div></div>`;
   }
 
   const mix = (color, share) => `color-mix(in srgb, ${esc(color)} ${Math.round(Math.min(Math.max(share, 0), 1) * 100)}%, transparent)`;
@@ -1186,6 +1561,8 @@
     S.cmp = S.cmp.filter((other) => other !== id);
     S.step = S.sel = null;
     S.seg = 0;
+    S.view = null;
+    S.pendingRender = false;
     refresh(true);
   }
 
@@ -1220,18 +1597,20 @@
 
   const ACTIONS = {
     tab(el) { S.tab = el.dataset.tab; refresh(true); },
-    auto() { S.auto = !S.auto; S.countdown = REFRESH_S; chrome(); },
+    auto() {
+      S.auto = !S.auto;
+      S.countdown = REFRESH_S;
+      chrome();
+      if (S.auto) {
+        if (S.pendingRender) { S.pendingRender = false; render(true); }
+        if (!BUNDLE) refresh(false, true);
+      }
+    },
     refresh() { refresh(true); },
     theme: setTheme,
     copy(el) { copy(el.dataset.copy); },
     step(el) { S.step = Number(el.dataset.step); render(); },
     latest() { S.step = null; render(); },
-    lock(el, event) {  // a click on a panel locks the step under the pointer; the same step again unlocks
-      const step = stepUnder(el, event);
-      if (!isNum(step)) return;
-      S.step = S.step === step ? null : step;
-      render();
-    },
     goto(el) { drill(el.dataset.tab, Number(el.dataset.step), {}); },
     drill(el) {
       const target = arr(S.snap[S.run]?.diagnostics)[Number(el.dataset.d)]?.drill;
@@ -1337,24 +1716,44 @@
       const menu = $("compare");
       if (menu.open && !menu.contains(event.target)) menu.open = false;
     });
-    // `toggle` does not bubble: it is caught on the way down. The explorer draws its charts only while open.
+    // `toggle` does not bubble: it is caught on the way down. Record every fold's open state so refreshes keep it.
     document.addEventListener("toggle", (event) => {
       const el = event.target;
-      if (el?.dataset?.k !== "explorer" || el.open === S.explorer) return;
-      S.explorer = el.open;
-      render();
+      const key = el?.dataset?.k;
+      if (!key) return;
+      if (key === "explorer") {
+        if (el.open === S.explorer) return;
+        S.explorer = el.open;
+        render();
+        return;
+      }
+      S.details[detailKey(key)] = Boolean(el.open);
     }, true);
+    const flushPending = () => {
+      if (S.pendingRender && !isSelectingText()) {
+        S.pendingRender = false;
+        render(true);
+      }
+    };
+    document.addEventListener("selectionchange", flushPending);
+    document.addEventListener("mouseup", flushPending);
+    document.addEventListener("focusout", (event) => {
+      const el = event.target;
+      if (el?.tagName !== "SELECT" || !S.view?.staleSelect) return;
+      S.blurred = el;
+      try { render(true); } finally { S.blurred = null; }
+    });
     window.addEventListener("hashchange", () => { readUrl(); refresh(true); });
     // A hidden tab stops polling; coming back refreshes at once.
     document.addEventListener("visibilitychange", () => {
-      if (!document.hidden && S.auto && !BUNDLE) refresh();
+      if (!document.hidden && S.auto && !BUNDLE) refresh(false, true);
       else chrome();
     });
     if (!BUNDLE) {
       setInterval(() => {
         if (!S.auto || document.hidden) return;
         S.countdown -= 1;
-        if (S.countdown <= 0) refresh();
+        if (S.countdown <= 0) refresh(false, true);
         else chrome();
       }, 1000);
     }

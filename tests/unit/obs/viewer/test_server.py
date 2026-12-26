@@ -6,6 +6,7 @@ import http.client
 import inspect
 import json
 import re
+import subprocess
 import threading
 from urllib.parse import quote
 
@@ -395,7 +396,7 @@ def test_the_overview_is_wired_by_delegated_actions_and_never_trusts_its_storage
     assert '<details class="explorer" data-k="explorer"${S.explorer ? " open" : ""}>' in script  # closed by default
     assert "explorer: false" in script and "S.explorer ? explorerBody(snap) : \"\"" in script
     for used in ("ovbar", "lockbox", "diag-ok", "cards", "card", "panels", "panel", "phead", "pempty", "pline",
-                 "pdot", "pval", "pfill", "pref", "plock", "cross", "explorer", "pin", "resume"):
+                 "pdot", "pval", "pfill", "pref", "cross", "explorer", "pin", "resume"):
         assert f'class="{used}' in script and re.search(rf"\.{used}\b", style), used
     assert all(f".c{tone} " in style for tone in range(9))  # the nine series colours are classes
 
@@ -568,3 +569,473 @@ def test_the_default_address_is_loopback_and_a_wildcard_needs_an_explicit_host_n
             thread.join(timeout=10)
     with ViewerServer(store, port=0) as local:
         assert local.url == f"http://{LOCAL}:{local.server_address[1]}/"
+
+
+LIVE_DOM_HARNESS = r"""
+const fs = require("fs");
+const vm = require("vm");
+const [appPath, stagesPath] = process.argv.slice(2);
+const stages = JSON.parse(fs.readFileSync(stagesPath, "utf8"));
+let stageIndex = 0;
+
+// Minimal tree DOM implementing innerHTML parsing, querySelector/All, contains, focus, scroll and details.open.
+const VOID = new Set([
+  "area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr",
+]);
+const decode = (s) => s.replace(/&#(\d+);/g, (_, n) => String.fromCharCode(Number(n)));
+class El {
+  constructor(tag, attrs = {}) {
+    this.tagName = tag.toUpperCase();
+    this.attrs = {};
+    this.dataset = {};
+    this.children = [];
+    this.parentNode = null;
+    this._text = "";
+    this.style = {};
+    this.hidden = false;
+    this.open = false;
+    this.checked = false;
+    this.disabled = false;
+    this.value = "";
+    this.scrollTop = 0;
+    this.scrollLeft = 0;
+    this.scrollWidth = 200;
+    this.selectionStart = 0;
+    this.selectionEnd = 0;
+    this.scrollIntoViewCalls = 0;
+    for (const [k, v] of Object.entries(attrs)) this.setAttribute(k, v);
+  }
+  get id() { return this.attrs.id || ""; }
+  set id(v) { this.attrs.id = String(v); }
+  get className() { return this.attrs.class || ""; }
+  set className(v) { this.attrs.class = String(v); }
+  setAttribute(name, value) {
+    const val = value === "" ? "" : String(value);
+    this.attrs[name] = val;
+    if (name.startsWith("data-")) {
+      const camel = name.slice(5).replace(/-([a-z])/g, (_, c) => c.toUpperCase());
+      this.dataset[camel] = val;
+    }
+    if (name === "open") this.open = true;
+    if (name === "checked") this.checked = true;
+    if (name === "disabled") this.disabled = true;
+    if (name === "value") this.value = val;
+    if (name === "hidden") this.hidden = true;
+  }
+  getAttribute(name) { return Object.hasOwn(this.attrs, name) ? this.attrs[name] : null; }
+  get scrollHeight() { return this.children.length * 44; }
+  append(child) { child.parentNode = this; this.children.push(child); }
+  insertBefore(child, ref) {
+    child.parentNode = this;
+    const at = ref ? this.children.indexOf(ref) : -1;
+    if (at >= 0) this.children.splice(at, 0, child);
+    else this.children.push(child);
+  }
+  contains(node) {
+    for (let cur = node; cur; cur = cur.parentNode) if (cur === this) return true;
+    return false;
+  }
+  get textContent() {
+    return this.children.length ? this.children.map((c) => c.textContent).join("") : this._text;
+  }
+  set textContent(v) { this.children = []; this._text = String(v); }
+  get innerHTML() {
+    return this.children.map((c) => c.outerHTML).join("") || this._text;
+  }
+  get outerHTML() {
+    const t = this.tagName.toLowerCase();
+    const a = Object.entries(this.attrs).map(([k, v]) => v === "" ? ` ${k}` : ` ${k}="${v}"`).join("");
+    if (VOID.has(t)) return `<${t}${a} />`;
+    return `<${t}${a}>${this.innerHTML}</${t}>`;
+  }
+  set innerHTML(html) {
+    this.children = [];
+    this._text = "";
+    const stack = [this];
+    const re = /<\/([a-zA-Z0-9-]+)>|<([a-zA-Z0-9-]+)([^>]*?)(\/)?>|([^<]+)/g;
+    let m;
+    while ((m = re.exec(String(html))) !== null) {
+      if (m[1]) {
+        if (stack.length > 1) stack.pop();
+      } else if (m[2]) {
+        const tag = m[2].toLowerCase(), rawAttrs = m[3] || "", selfClose = Boolean(m[4]) || VOID.has(tag);
+        const attrs = {};
+        for (const am of rawAttrs.matchAll(/([a-zA-Z0-9_:-]+)(?:="([^"]*)")?/g)) {
+          attrs[am[1]] = am[2] !== undefined ? decode(am[2]) : "";
+        }
+        const el = new El(tag, attrs);
+        stack[stack.length - 1].append(el);
+        if (!selfClose) stack.push(el);
+      } else if (m[5]) {
+        stack[stack.length - 1]._text += decode(m[5]);
+      }
+    }
+    if (this.tagName === "SELECT") {
+      const sel = this.children.find((c) => Object.hasOwn(c.attrs, "selected")) || this.children[0];
+      if (sel) this.value = sel.value;
+    }
+  }
+  matches(selector) {
+    const sel = selector.trim();
+    if (sel.includes(",")) return sel.split(",").some((s) => this.matches(s));
+    const parts = sel.split(/\s+/);
+    if (parts.length > 1) {
+      if (!this.matches(parts[parts.length - 1])) return false;
+      let ancestor = this.parentNode;
+      for (let i = parts.length - 2; i >= 0; i -= 1) {
+        while (ancestor && !ancestor.matches(parts[i])) ancestor = ancestor.parentNode;
+        if (!ancestor) return false;
+        ancestor = ancestor.parentNode;
+      }
+      return true;
+    }
+    let rem = sel;
+    const tagM = rem.match(/^([a-zA-Z0-9-]+)/);
+    if (tagM) { if (this.tagName !== tagM[1].toUpperCase()) return false; rem = rem.slice(tagM[0].length); }
+    for (const idM of rem.matchAll(/#([a-zA-Z0-9_-]+)/g)) if (this.id !== idM[1]) return false;
+    for (const clsM of rem.matchAll(/\.([a-zA-Z0-9_-]+)/g)) {
+      if (!this.className.split(/\s+/).includes(clsM[1])) return false;
+    }
+    for (const attrM of rem.matchAll(/\[([a-zA-Z0-9_-]+)(?:=['"]([^'"]*)['"])?\]/g)) {
+      if (!Object.hasOwn(this.attrs, attrM[1])) return false;
+      if (attrM[2] !== undefined && this.attrs[attrM[1]] !== attrM[2]) return false;
+    }
+    return true;
+  }
+  querySelectorAll(selector) {
+    const out = [];
+    const walk = (n) => { for (const c of n.children) { if (c.matches(selector)) out.push(c); walk(c); } };
+    walk(this);
+    return out;
+  }
+  querySelector(selector) { return this.querySelectorAll(selector)[0] || null; }
+  closest(selector) {
+    for (let cur = this; cur; cur = cur.parentNode) if (cur.matches(selector)) return cur;
+    return null;
+  }
+  focus() { document.activeElement = this; }
+  blur() { if (document.activeElement === this) document.activeElement = null; }
+  setSelectionRange(a, b) { this.selectionStart = a; this.selectionEnd = b; }
+  scrollIntoView() { this.scrollIntoViewCalls += 1; }
+  getBoundingClientRect() { return { left: 0, top: 0, width: 460, height: 200 }; }
+}
+
+const topIds = [
+  "run", "compare", "compare-label", "compare-list", "tabs", "auto", "refresh",
+  "fresh", "theme", "alert", "page", "foot", "tip", "toast",
+];
+const topNodes = Object.fromEntries(topIds.map((id) => [id, new El(id === "run" ? "select" : "div", { id })]));
+topNodes.auto.setAttribute("data-act", "auto");
+const listeners = { document: {}, window: {} };
+let intervalFn = null;
+let selectionState = { isCollapsed: true, text: "" };
+const fetchCalls = [];
+
+const document = {
+  readyState: "complete", hidden: false, activeElement: null,
+  documentElement: { dataset: {} }, body: new El("body"),
+  getElementById(id) {
+    if (topNodes[id]) return topNodes[id];
+    return topNodes.page.querySelector(`#${id}`);
+  },
+  querySelector(sel) { return topNodes.page.querySelector(sel); },
+  querySelectorAll(sel) { return topNodes.page.querySelectorAll(sel); },
+  addEventListener(type, fn) { (listeners.document[type] ||= []).push(fn); },
+  createElement(tag) { return new El(tag); },
+};
+const location = { search: "", hash: "#tab=trajectories&run=live-run" };
+const window = {
+  innerWidth: 1400, innerHeight: 900, scrollX: 0, scrollY: 0,
+  scrollTo(x, y) { window.scrollX = x; window.scrollY = y; },
+  getSelection() { return { isCollapsed: selectionState.isCollapsed, toString: () => selectionState.text }; },
+  addEventListener(type, fn) { (listeners.window[type] ||= []).push(fn); },
+};
+async function fetchStub(url) {
+  const u = new URL(url, "http://viewer.example");
+  const route = u.pathname.replace(/^\/api\//, "");
+  const stage = stages[stageIndex];
+  fetchCalls.push({ stage: stageIndex, route, query: u.search });
+  let payload;
+  if (route === "runs") payload = stage.runs;
+  else {
+    const runId = u.searchParams.get("run");
+    if (route === "snapshot") {
+      const snap = stage.snapshot[runId];
+      payload = u.searchParams.get("since") === snap.version ? { unchanged: true, version: snap.version } : snap;
+    } else if (route === "rollouts") payload = stage.rollouts[runId];
+    else if (route === "rollout") payload = stage.rollout[runId][u.searchParams.get("i")];
+    else if (route === "audit") payload = stage.audit[runId][u.searchParams.get("i")];
+    else if (route === "trace") payload = stage.trace[runId];
+    else throw new Error("unexpected route: " + route);
+  }
+  return { ok: true, status: 200, json: async () => payload, text: async () => String(payload) };
+}
+const sandbox = {
+  document, window, location, fetch: fetchStub,
+  history: { replaceState(_s, _t, url) { location.hash = String(url); } },
+  localStorage: { getItem() { return null; }, setItem() {} },
+  setInterval(fn) { intervalFn = fn; }, setTimeout() {}, clearTimeout() {},
+  URLSearchParams, console, navigator: {}, URL, Blob: function () {},
+};
+vm.createContext(sandbox);
+const errors = [];
+process.on("unhandledRejection", (e) => errors.push(String((e && e.stack) || e)));
+const settle = async () => { for (let i = 0; i < 40; i += 1) await new Promise((r) => setImmediate(r)); };
+const fire = async (target, type, extra = {}) => {
+  for (const fn of listeners.document[type] || []) fn({ target, preventDefault() {}, ...extra });
+  await settle();
+};
+const tickRefresh = async (ticks = 5) => {
+  for (let i = 0; i < ticks; i += 1) intervalFn();
+  await settle();
+};
+const assert = (cond, msg) => { if (!cond) throw new Error("ASSERT FAILED: " + msg); };
+
+(async () => {
+  vm.runInContext(fs.readFileSync(appPath, "utf8"), sandbox, { filename: "app.js" });
+  await settle();
+
+  // 1. Trajectories reading state: step 1 rollout i=1 loaded, <details> opened, scrolled down, step select focused.
+  assert(location.hash.includes("i=1"), "initial selection should pin rollout i=1: " + location.hash);
+  const articleBefore = topNodes.page.querySelector("article.traj");
+  const thinkBefore = topNodes.page.querySelector("details.think");
+  assert(articleBefore && thinkBefore, "trajectory detail and think fold must render");
+  thinkBefore.open = true;
+  await fire(thinkBefore, "toggle");
+  const stepSelectBefore = topNodes.page.querySelector('[data-f="step"]');
+  const allStepsOptBefore = stepSelectBefore.children[0];
+  stepSelectBefore.focus();
+  const tlist = topNodes.page.querySelector('[data-scroll="tlist"]');
+  tlist.scrollTop = 120;
+  const tlistHeightBefore = tlist.scrollHeight;
+  window.scrollY = 450;
+  const scrollCallsBefore = topNodes.page.querySelectorAll(".trow").reduce((n, el) => n + el.scrollIntoViewCalls, 0);
+
+  // Background auto-refresh brings steps 2 and 3 (stage 1) while stepSelect holds focus.
+  stageIndex = 1;
+  await tickRefresh(5);
+  assert(location.hash.includes("i=1"), "auto-refresh must keep step 1 rollout i=1 pinned: " + location.hash);
+  const articleAfter = topNodes.page.querySelector("article.traj");
+  const thinkAfter = topNodes.page.querySelector("details.think");
+  assert(articleAfter === articleBefore, "detail <article> DOM node must not be recreated on auto-refresh");
+  assert(thinkAfter === thinkBefore && thinkAfter.open === true, "<details> node identity and open state must hold");
+  const expectedScroll = 120 + (tlist.scrollHeight - tlistHeightBefore);
+  assert(tlist.scrollHeight > tlistHeightBefore && tlist.scrollTop === expectedScroll && window.scrollY === 450,
+    `scroll must compensate prepended rows: tlist=${tlist.scrollTop} expected=${expectedScroll} win=${window.scrollY}`);
+  const scrollCallsAfter = topNodes.page.querySelectorAll(".trow").reduce((n, el) => n + el.scrollIntoViewCalls, 0);
+  assert(scrollCallsAfter === 0 && scrollCallsBefore >= 0, "auto-refresh must not call scrollIntoView on list rows");
+  assert(document.activeElement === stepSelectBefore && stepSelectBefore.children[0] === allStepsOptBefore,
+    "focused step <select> must append new options in place without rebuilding existing options");
+  const stepOptions = stepSelectBefore.children.map((o) => o.value);
+  assert(stepOptions.includes("2") && stepOptions.includes("3") && stepSelectBefore.value === "",
+    "focused step filter options must include new steps and keep selection: " + stepOptions);
+  assert(topNodes.page.querySelector('[data-part="t-count"]').textContent === "6 of 6", "count must update in place");
+  stepSelectBefore.blur();
+
+  // 2. Token Audit reading state: step 1 audited rollout i=0 pinned across step 4 arrival while picker holds focus.
+  location.hash = "#tab=audit&run=live-run&i=0";
+  for (const fn of listeners.window.hashchange || []) fn();
+  await settle();
+  const tokensBefore = topNodes.page.querySelector(".tokens");
+  assert(tokensBefore, "token audit body must render");
+  const auditSelectBefore = topNodes.page.querySelector("#audit-rollout");
+  const origAuditOpt = auditSelectBefore.children[0];
+  auditSelectBefore.focus();
+  stageIndex = 2;
+  await tickRefresh(5);
+  assert(location.hash.includes("i=0"), "token audit selection must stay pinned on i=0: " + location.hash);
+  assert(topNodes.page.querySelector(".tokens") === tokensBefore, "token audit .tokens DOM node must not be recreated");
+  assert(document.activeElement === auditSelectBefore && auditSelectBefore.children.includes(origAuditOpt),
+    "focused audit <select> must insert new options in place without wiping existing options");
+  const auditOptions = auditSelectBefore.children.map((o) => o.value);
+  assert(auditOptions.length === 2 && auditOptions[1] === "0" && auditSelectBefore.value === "0",
+    "focused audit picker must prepend new audited rollout and keep selection: " + auditOptions);
+  auditSelectBefore.blur();
+
+  // 3. Active text selection defers auto-refresh DOM updates until selection clears (and scrollTop=0 stays at 0).
+  location.hash = "#tab=trajectories&run=live-run&i=1";
+  for (const fn of listeners.window.hashchange || []) fn();
+  await settle();
+  const tlistTop = topNodes.page.querySelector('[data-scroll="tlist"]');
+  tlistTop.scrollTop = 0;
+  selectionState = { isCollapsed: false, text: "long reasoning snippet" };
+  stageIndex = 3;
+  await tickRefresh(5);
+  const deferredCount = topNodes.page.querySelector('[data-part="t-count"]').textContent;
+  assert(deferredCount === "8 of 8", "DOM update must defer while selecting: " + deferredCount);
+  assert(topNodes.fresh.textContent.includes("selecting"),
+    "freshness label should indicate deferred selection: " + topNodes.fresh.textContent);
+  selectionState = { isCollapsed: true, text: "" };
+  await fire(document, "selectionchange");
+  assert(topNodes.page.querySelector('[data-part="t-count"]').textContent === "10 of 10",
+    "deferred update must flush once selection clears");
+  assert(tlistTop.scrollTop === 0, "list pinned at top (scrollTop=0) stays at 0 when new rows arrive");
+
+  // 4. Pause / Resume auto-refresh toggle in top bar and Overview runHead.
+  location.hash = "#tab=overview&run=live-run&explorer=1";
+  for (const fn of listeners.window.hashchange || []) fn();
+  await settle();
+  assert(topNodes.auto.dataset.state === "live" && topNodes.auto.textContent.includes("Live"), "top bar starts Live");
+  const headToggle = topNodes.page.querySelector(".auto-toggle");
+  assert(headToggle && headToggle.textContent === "Live", "running Overview shows Live toggle badge next to status");
+  // Collapse a metric group ("Rewards & Eval") and focus #metric-filter with query "reward", scroll down.
+  const firstGroup = topNodes.page.querySelector("details.group");
+  firstGroup.open = false;
+  await fire(firstGroup, "toggle");
+  const filterInput = topNodes.page.querySelector("#metric-filter");
+  filterInput.value = "reward";
+  filterInput.focus();
+  filterInput.setSelectionRange(6, 6);
+  await fire(filterInput, "input");
+  window.scrollY = 320;
+  // Pause via top-bar button, advance stage 4, tick 10 times -> zero fetches while paused.
+  await fire(topNodes.auto, "click");
+  assert(topNodes.auto.dataset.state === "paused" && topNodes.auto.textContent === "Paused", "top bar shows Paused");
+  assert(topNodes.page.querySelector(".auto-toggle").textContent === "Paused", "Overview toggle badge syncs to Paused");
+  stageIndex = 4;
+  const callsWhilePausedBefore = fetchCalls.length;
+  await tickRefresh(10);
+  assert(fetchCalls.length === callsWhilePausedBefore, "no fetch should run while auto-refresh is paused");
+  // Resume -> immediately fetches stage 4 and preserves Overview explorer/group/filter focus/scroll.
+  await fire(topNodes.auto, "click");
+  assert(topNodes.auto.dataset.state === "live" && fetchCalls.length > callsWhilePausedBefore,
+    "resume fetches immediately");
+  assert(topNodes.page.querySelector("details.explorer").open === true, "explorer stays open after refresh");
+  assert(topNodes.page.querySelector("details.group").open === false, "collapsed metric group stays collapsed");
+  const filterAfter = topNodes.page.querySelector("#metric-filter");
+  const filterKept = filterAfter && filterAfter.value === "reward"
+    && document.activeElement === filterAfter && filterAfter.selectionStart === 6;
+  assert(filterKept, "metric-filter keeps value, focus, and cursor after auto-refresh");
+  assert(window.scrollY === 320, "Overview window scroll stays put after auto-refresh");
+
+  // 5. Cross-run <details> isolation + neutral "Auto · 5s" label for finished runs.
+  topNodes.run.value = "done-run";
+  await fire(topNodes.run, "change");
+  assert(topNodes.auto.dataset.state === "auto" && topNodes.auto.textContent.includes("Auto"),
+    "finished run shows neutral Auto label: " + topNodes.auto.dataset.state + " / " + topNodes.auto.textContent);
+  assert(!topNodes.page.querySelector(".auto-toggle"), "finished run Overview has no live auto-toggle badge");
+  assert(topNodes.page.querySelector("details.group").open === true,
+    "switching runs must not leak collapsed metric group state from previous run");
+  await fire(topNodes.auto, "click");
+  assert(topNodes.auto.dataset.state === "paused" && topNodes.auto.textContent === "Paused", "finished run pauses");
+  await fire(topNodes.auto, "click");
+  assert(topNodes.auto.dataset.state === "auto" && topNodes.auto.textContent.includes("Auto"),
+    "resuming finished run restores neutral Auto state");
+  location.hash = "#tab=trajectories&run=done-run&i=1";
+  for (const fn of listeners.window.hashchange || []) fn();
+  await settle();
+  const doneThink = topNodes.page.querySelector("details.think");
+  assert(doneThink && doneThink.open === false,
+    "switching runs must not leak opened <think> fold state from live-run into done-run");
+  assert(errors.length === 0, "unexpected errors: " + errors.join("; "));
+  console.log("LIVE_DOM_OK");
+})().catch((err) => { console.error(err.stack || err); process.exit(1); });
+"""
+
+
+def test_auto_refresh_preserves_reading_state_in_trajectories_audit_and_overview(tmp_path):
+    """Live auto-refresh never interrupts trajectory/audit reading: selection stays pinned,
+    unchanged detail DOM nodes keep object identity (===), folds and scroll stay put,
+    active text selections defer repaints, and Live/Paused reliably pauses and resumes."""
+    from mint_cookbook.obs.viewer.export import export_html
+
+    from .js_templates import NODE
+
+    if NODE is None:
+        return
+    runs = tmp_path / "runs"
+    writer = RunWriter(runs / "live-run")
+    writer.write_run(mode="sync", model="demo/model", config={"total_steps": 10})
+    with RunWriter(runs / "done-run") as done_writer:
+        done_writer.write_run(mode="sync", model="demo/model", config={"total_steps": 1})
+        done_writer.log_metrics({"critic/rewards/mean": 0.6, "loss": 0.5, "timing_s/train": 1.0}, step=1)
+        for slot in range(2):
+            done_writer.log_rollout({
+                "step": 1, "group_id": "g@1", "task_id": "t1", "rollout_id": f"d1-r{slot}",
+                "reward": float(slot), "outcome": {"status": "verdict"},
+                "segments": [{"index": 0, "turns": [{
+                    "turn": 0, "prompt_tokens": 10, "response_tokens": 20,
+                    "prompt_text": "done prompt", "response_text": "<think>done reason</think>done ans",
+                }]}],
+            })
+    store = RunStore(runs)
+
+    def add_step(step: int, *, audited: bool = False) -> None:
+        writer.log_metrics(
+            {"critic/rewards/mean": 0.4 + 0.05 * step, "loss": 1.0 / step, "timing_s/train": 1.0}, step=step,
+        )
+        for slot in range(2):
+            rid = f"s{step}-r{slot}"
+            turn = {
+                "turn": 0, "prompt_tokens": 10, "response_tokens": 20,
+                "prompt_text": f"prompt step {step}",
+                "response_text": f"<think>reasoning {step}</think>answer {step}",
+            }
+            writer.log_rollout({
+                "step": step, "group_id": f"g@{step}", "task_id": f"t{step}", "rollout_id": rid,
+                "reward": float(slot), "outcome": {"status": "verdict"},
+                "segments": [{"index": 0, "turns": [turn]}],
+            })
+        if audited:
+            writer.log_token_audit({
+                "step": step, "rollout_id": f"s{step}-r0", "segment_index": 0, "num_segments": 1,
+                "token_ids": [1, 2, 3], "token_texts": ["hi", " ", "world"], "action_mask": [0, 1, 1],
+                "weights": [0.0, 1.0, 1.0], "behavior_logprobs": [None, -0.5, -0.4],
+                "trainer_logprobs": [None, -0.5, -0.4], "ratios": [None, 1.0, 1.0],
+            })
+
+    def capture_stage() -> dict:
+        run_ids = ("live-run", "done-run")
+        indices = {rid: api(store, "rollouts", {"run": rid}) for rid in run_ids}
+        return {
+            "runs": api(store, "runs", {}),
+            "snapshot": {rid: api(store, "snapshot", {"run": rid}) for rid in run_ids},
+            "rollouts": indices,
+            "rollout": {
+                rid: {
+                    str(r["i"]): api(store, "rollout", {"run": rid, "i": str(r["i"])})
+                    for r in indices[rid]["rollouts"]
+                }
+                for rid in run_ids
+            },
+            "audit": {
+                rid: {
+                    str(r["i"]): api(store, "audit", {"run": rid, "i": str(r["i"])})
+                    for r in indices[rid]["rollouts"] if r["audit"]
+                }
+                for rid in run_ids
+            },
+            "trace": {rid: api(store, "trace", {"run": rid}) for rid in run_ids},
+        }
+
+    stages = []
+    add_step(1, audited=True)
+    stages.append(capture_stage())  # stage 0: step 1 (2 rollouts, 1 audited)
+    add_step(2)
+    add_step(3)
+    stages.append(capture_stage())  # stage 1: steps 1..3 (6 rollouts)
+    add_step(4, audited=True)
+    stages.append(capture_stage())  # stage 2: steps 1..4 (8 rollouts, 2 audited)
+    add_step(5)
+    stages.append(capture_stage())  # stage 3: steps 1..5 (10 rollouts)
+    add_step(6)
+    stages.append(capture_stage())  # stage 4: steps 1..6 (12 rollouts)
+
+    scratch = tmp_path / "node-live"
+    scratch.mkdir()
+    app_js = scratch / "app.js"
+    stages_json = scratch / "stages.json"
+    harness_js = scratch / "live_harness.js"
+    app_js.write_text(static_text("app.js"), encoding="utf-8")
+    stages_json.write_text(json.dumps(stages), encoding="utf-8")
+    harness_js.write_text(LIVE_DOM_HARNESS, encoding="utf-8")
+    done = subprocess.run([NODE, str(harness_js), str(app_js), str(stages_json)],
+                          capture_output=True, text=True, timeout=60, check=False)
+    assert done.returncode == 0 and "LIVE_DOM_OK" in done.stdout, done.stdout + done.stderr
+
+    # Offline static HTML export stays clean: no live-only auto-toggle markup and no inline on*= handlers.
+    exported = export_html(store, tmp_path / "report.html").read_text(encoding="utf-8")
+    body_before_script = exported.split("<body", 1)[1].split("<script", 1)[0]
+    assert "sha256-" in exported and "auto-toggle" in static_text("style.css")
+    assert "auto-toggle" not in body_before_script
+    assert re.search(r"\bon[a-z]+\s*=", body_before_script, re.IGNORECASE) is None

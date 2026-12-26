@@ -926,3 +926,42 @@ def test_without_a_length_the_shares_of_the_length_panel_take_the_left_axis(tmp_
     both = panel(overview_of(tmp_path, "both"), "length")  # with a length, nothing moves
     assert [(item["key"], item["axis"]) for item in both["series"]] == [("mean", "left"), ("clip", "right")]
     assert both["axes"]["left"]["unit"] == "tokens" and both["axes"]["right"]["unit"] == "pct"
+
+
+def test_the_learning_curve_note_matches_what_was_actually_logged(tmp_path):
+    """Skipping the initial evaluation (or logging none at all) must not claim a step 0 baseline."""
+    with RunWriter(tmp_path / "with-baseline") as writer:
+        writer.log_eval({"pass_at_1": 0.25}, step=0)
+        writer.log_metrics({"critic/rewards/mean": 0.5, "timing_s/train": 1.0}, step=1)
+    with RunWriter(tmp_path / "skip-no-eval") as writer:
+        writer.write_run(mode="sync", config={"skip_initial_eval": True})
+        for step, reward in enumerate((0.5, 0.484375, 0.3875, 0.5375), 1):
+            writer.log_metrics({"critic/rewards/mean": reward, "timing_s/train": 1.0}, step=step)
+    with RunWriter(tmp_path / "skip-later-eval") as writer:
+        writer.log_metrics({"critic/rewards/mean": 0.5, "timing_s/train": 1.0}, step=1)
+        writer.log_eval({"pass_at_1": 0.6}, step=2)
+    with RunWriter(tmp_path / "sft") as writer:
+        writer.log_metrics({"loss": 1.5, "timing_s/train": 1.0}, step=1)
+    with RunWriter(tmp_path / "eval-step0") as writer:
+        writer.write_run(mode="eval", config={"eval_only": True})
+        writer.log_eval({"pass_at_1": 0.4}, step=0)
+    with RunWriter(tmp_path / "eval-step2") as writer:
+        writer.write_run(mode="eval", config={"eval_only": True})
+        writer.log_eval({"pass_at_1": 0.4}, step=2)
+    RunWriter(tmp_path / "empty")
+
+    assert panel(overview_of(tmp_path, "with-baseline"), "learning")["note"] == (
+        "train reward: optimizer steps only \u00b7 eval: includes the step 0 baseline"
+    )
+    assert panel(overview_of(tmp_path, "skip-no-eval"), "learning")["note"] == (
+        "train reward: optimizer steps only \u00b7 no evaluation logged"
+    )
+    assert panel(overview_of(tmp_path, "skip-later-eval"), "learning")["note"] == (
+        "train reward: optimizer steps only \u00b7 eval: no step 0 baseline"
+    )
+    assert panel(overview_of(tmp_path, "sft"), "learning")["note"] == (
+        "loss: optimizer steps only \u00b7 no evaluation logged"
+    )
+    assert panel(overview_of(tmp_path, "eval-step0"), "learning")["note"] == "eval: includes the step 0 baseline"
+    assert panel(overview_of(tmp_path, "eval-step2"), "learning")["note"] == "eval: no step 0 baseline"
+    assert panel(overview_of(tmp_path, "empty"), "learning")["note"] is None

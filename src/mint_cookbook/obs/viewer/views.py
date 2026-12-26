@@ -582,13 +582,21 @@ def _learning(series: Mapping[str, Points], trained: set[int], eval_only: bool) 
              _series("eval_score", "eval pass@1" if unit == "pct" else "eval reward", score, metric=logged, unit=unit,
                      axis="left" if shared or not reward else "right", color=2)]
     two_axes = bool(reward) and bool(score) and not shared
+    note_parts = []
+    if reward:
+        note_parts.append(f"{reward_label}: optimizer steps only")
+    if score:
+        has_baseline = any(step == 0 for step, _ in score)
+        note_parts.append("eval: includes the step 0 baseline" if has_baseline else "eval: no step 0 baseline")
+    elif reward:
+        note_parts.append("no evaluation logged")
     panel = _panel(
         "learning", "Learning curve", "lines", lines,
         _axis("reward \u00b7 pass@1" if shared and score else reward_label if reward else lines[1]["label"],
               "num" if reward else unit, *((0.0, 1.0) if shared and score else (None, None))),
         right=_axis(lines[1]["label"], unit, *((0.0, 1.0) if unit == "pct" else (None, None))) if two_axes else None,
         compare=True, badges=["eval-only"] if eval_only else [],
-        note="train reward: optimizer steps only \u00b7 eval: includes the step 0 baseline",
+        note=" \u00b7 ".join(note_parts) or None,
         empty="No train reward and no evaluation score was logged.")
     step, value = _latest(reward)
     train = _card(

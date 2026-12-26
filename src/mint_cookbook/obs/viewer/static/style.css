@@ -62,6 +62,15 @@ header { border-bottom: 1px solid var(--line); position: sticky; top: 0; backgro
 .btn:hover, select:hover { background-color: var(--hover); }
 .btn.icon { width: 34px; padding: 0; justify-content: center; font-size: 16px; }
 .btn[aria-pressed="true"] { border-color: var(--ink); }
+#auto[data-state="live"]::before, #auto[data-state="paused"]::before, .badge.auto-toggle::before {
+  content: ""; width: 7px; height: 7px; border-radius: 50%; background: var(--green); flex: none;
+}
+#auto[data-state="paused"]::before, .badge.auto-toggle.paused::before { background: var(--gold); }
+#auto[data-state="paused"] { border-color: var(--gold); color: var(--gold); }
+.badge.auto-toggle { cursor: pointer; }
+.badge.auto-toggle.live { color: var(--green); background: var(--green-bg); border-color: transparent; }
+.badge.auto-toggle.paused { color: var(--gold); background: var(--gold-bg); border-color: transparent; }
+.badge.auto-toggle:hover { filter: brightness(0.95); }
 .btn.primary { background: var(--ink); color: var(--bg); border-color: var(--ink); }
 .btn.primary:hover { opacity: 0.85; background: var(--ink); }
 .btn.mini { height: 24px; padding: 0 8px; font-size: 12px; }
@@ -232,7 +241,6 @@ i.c0, i.c1, i.c2, i.c3, i.c4, i.c5, i.c6, i.c7, i.c8 { background: var(--c); }
 .pref.error { stroke: var(--red); }
 .preflabel { fill: var(--gold); font: 10px var(--mono); }
 .preflabel.error { fill: var(--red); }
-.plock { stroke: var(--accent); stroke-width: 1.5; }
 .panel .cross { stroke: var(--sub); stroke-width: 1; stroke-dasharray: 3 3; }
 
 /* ----- overview: pinned metrics and the metric explorer ----- */

@@ -697,12 +697,12 @@ class Markup(HTMLParser):
 
 
 TABS = ("overview", "trajectories", "audit", "timeline")
-ACTS = ("drill", "step", "metric", "lock", "ema", "goto", "latest", "pin")
+ACTS = ("drill", "step", "metric", "ema", "goto", "latest", "pin")
 
 
 def overview_clicks(run: str) -> list[tuple[str, str]]:
     """Every kind of button the Overview of ``run`` has, pressed: a finding's jump, a step chip, a metric
-    link, a panel (which locks a step), the smoothing switch, a locked step's jumps and its release, a pin."""
+    link, the smoothing switch, a focused step's jumps and its release, a pin."""
     locked, drawer = f"#tab=overview&run={run}&step=1", f"#tab=overview&run={run}&explorer=1"
     return [(drawer if act == "pin" else locked, act) for act in ACTS]
 
