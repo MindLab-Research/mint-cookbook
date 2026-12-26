@@ -1,4 +1,20 @@
 {
+  "meta-models/Muse-Glimmer-30B": {
+    "revision": "1b461a261934254dc8f8a1cdce71687c72498b50",
+    "files": {
+      "tokenizer.json": "sha256:c9dbee66967b58f31a7c27f723c3760da3526ccd0427578e8905b0abb0031c4d",
+      "tokenizer_config.json": "sha256:e72d21f5db53b54cc5b197b6e0f30958258948a8158db6ba9dce0f8574e1c0b7",
+      "chat_template.jinja": "sha256:a76e17585a2ec4f00a4a398a17c9cdf9b9d8a870d5939e21c7ea0b234b92df99"
+    }
+  },
+  "zai-org/GLM-5.3-Flash": {
+    "revision": "46a050bec13002ad29ee795c16e61cf4fa3c4a9c",
+    "files": {
+      "tokenizer.json": "sha256:19e773648cb4e65de8660ea6365e10acca112d42a854923df93db4a6f333a82d",
+      "tokenizer_config.json": "sha256:98b1271574f41abf89427ae2dda030d94dc9478f0edc5a8bd240db213c6fd5fc",
+      "chat_template.jinja": "sha256:2614a3c896d53e265f564c23701173c0049f985dacfbae79fc4bcd9f5ba083f4"
+    }
+  },
   "Qwen/Qwen3.8-27B": {
     "revision": "37561816e66b5b9153b1b64c10968c18c1e6f4a0",
     "files": {
@@ -23,6 +39,22 @@
       "tokenizer_config.json": "sha256:905ca410d792e6ac350c8b3047f49ea51ab5e9a2e83f054226a68cf458112d15",
       "config.json": "sha256:14f1a7430d1af641c545ad54bff3c0541994dc5a8061cd58245ff6f484a0b1ba",
       "preprocessor_config.json": "sha256:87f21cf5bc2c54d3932ae6f9c1a7a7bae4fa08f622a78b92242ff291f1aaad3b"
+    }
+  },
+  "moonshotai/Kimi-K3": {
+    "revision": "301be1b88c89c0d3a763da6301352cb8fe399e90",
+    "files": {
+      "tiktoken.model": "sha256:b6c497a7469b33ced9c38afb1ad6e47f03f5e5dc05f15930799210ec050c5103",
+      "tokenizer_config.json": "sha256:5d0803c94db9cd78763499e0956c95fd5a225c14a727e5a6cf5db3f96f010a6e"
+    }
+  },
+  "thinkingmachines/Inkling-2-Small": {
+    "revision": "2ad1157016e1aac77b6ff1b770e7c05229403134",
+    "files": {
+      "tokenizer.json": "sha256:7f332727f9a3f093dd452a39cc978e6757627e5dad1b0673aa4e75174f236dd6",
+      "tokenizer_config.json": "sha256:6addc2bf8dc756dea8edd083a4ea3b67a66b8f513e9745a36e4a7cc0cc9f55ed",
+      "chat_template.jinja": "sha256:e9cfd8e75d1272633c2e72b3cc76e99567e2bc8912b960483aed483ad35d54c7",
+      "processor_config.json": "sha256:b326f9a5d49c037c463045bec4d80229f5463048df7d6de95b597667888228ae"
     }
   }
 }

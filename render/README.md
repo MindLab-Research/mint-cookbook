@@ -1,9 +1,12 @@
 # mint-render
 
-Chat renderers for MinT training. The package turns a message list into tokens and a loss mask. The core is independent of `tinker-cookbook`; the `tinker` extra supplies the Inkling adapter.
+Chat renderers for MinT training. The package turns a message list into tokens and a loss mask. The core is independent of `tinker-cookbook`. Only the older Inkling Small adapter requires the `tinker` extra.
 
 Registered names:
 
+- `muse_glimmer` (Muse Glimmer 30B text SFT and preview)
+- `kimi_k3` (moonshotai/Kimi-K3 text SFT and preview)
+- `inkling2` (thinkingmachines/Inkling-2-Small text SFT and preview)
 - `MindLab/qwen35`
 - `MindLab/qwen38`
 - `MindLab/qwen38_disable_thinking`
@@ -46,6 +49,8 @@ messages = resolve_model(name).adapt_messages([
 `adapt_messages` translates reasoning fields into the selected renderer's format without modifying the input. Numeric context suffixes reuse a known binding. Unknown snapshots raise `RendererError`.
 
 Use `Qwen/Qwen4-35B-A3B` to select `MindLab/qwen4`. The bundled tokenizer reads the pinned `tiktoken.model` and JSON configuration locally. The renderer encodes protocol markers separately from literal message text.
+
+Use the checkpoint names `moonshotai/Kimi-K3` and `thinkingmachines/Inkling-2-Small` for text SFT and preview. The platform resolves provider IDs before calling the renderer. Run `tests/test_text_sft.py` with the locked assets to check token IDs and supervised spans against the reference fixtures. Media and serving tool-call parsing are outside the scope of these two adapters.
 
 Run `python -m mint_render.assets --model <render-alias> --output <directory>` to prepare the selected tokenizer, or omit `--model` to prepare all bindings. HF assets are pinned by revision and SHA256 in the package's `tokenizers.lock.json`; set `MF_TOKENIZER_ROOT` to that directory. Only tokenizer files are downloaded, never model weights or Python code.
 

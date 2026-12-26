@@ -8,8 +8,25 @@ GLM JSONL 校验是本目录的消费者，不是第二份渲染规范。
 
 ## 注册名
 
+### Kimi K3 与 Inkling 2 Small 文本 SFT
+
+`moonshotai/Kimi-K3` 和 `thinkingmachines/Inkling-2-Small` 使用各自的渲染器。训练和预览共用锁定的本地数据，不执行远端分词代码。旧 Inkling Small 的 `tml_v0` 保持独立。
+
+按原消息选择全部回复、末条回复或指定 loss_mask。K3 的思考强度默认为 max，assistant 开头到 think 起始符为提示，消息结束后的分隔符不计入回复监督。Inkling 2 使用 0.9 思考强度，模型角色标记随回复一起监督。显式关闭思考监督只改变权重，不改变 token。自动生成的工具声明和思考强度不计入消息监督。按文本处理正文中的保留符号，拒绝多媒体输入。
+
+### Muse Glimmer 30B 文本 SFT
+
+`meta-models/Muse-Glimmer-30B` 使用 `muse_glimmer` 适配。以锁定的 ATEM 模板为准。模板生成系统提示、工具定义和消息正文，渲染器按消息边界交给共用监督逻辑。训练和预览共用本地渲染器。
+
+每个样本只有一个 BOS。assistant 头止于 `<|start|>assistant`，从收件人到结束符计入所选回复的监督。关闭推理监督时，把 `to=self` 段及回到 assistant 的头移入无监督前缀。普通多轮保留完整历史，按原消息的 all、last 或 loss_mask 选择目标，不重复计算历史。连续工具调用在同一个 assistant 回合内遵循模板的 EOM/EOT 边界。按消息自定义监督时，自动补的 system 不计入目标。拒绝非文本内容。
+
+### 注册表
+
 | Cookbook 名 | 类 | 用途 |
 |---|---|---|
+| `kimi_k3` | `KimiK3Renderer` | Kimi K3 文本 SFT 与预览 |
+| `inkling2` | `Inkling2Renderer` | Inkling 2 Small 文本 SFT 与预览 |
+| `muse_glimmer` | `MuseGlimmerRenderer` | Muse Glimmer 30B 文本 SFT 与预览 |
 | `MindLab/glm52` | `GLM52Renderer` | GLM-5.2 文本；thinking 开，effort 只有 high / max，默认 max |
 | `MindLab/glm53` | `GLM53Renderer` | GLM-5.3 文本；effort 为 low / high / max，默认 max |
 | `MindLab/glm52_disable_thinking` | `GLM52DisableThinkingRenderer` | thinking 关，header 预填 `<think></think>`，不写 effort 行 |

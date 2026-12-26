@@ -9,6 +9,9 @@ from pathlib import Path
 from typing import Any
 
 from mint_render.exceptions import RendererError
+from mint_render.inkling2 import INKLING2_RENDERER
+from mint_render.kimi_k3 import KIMI_K3_RENDERER, KimiK3Tokenizer
+from mint_render.muse_glimmer import MUSE_GLIMMER_RENDERER
 from mint_render.qwen4 import QWEN4_RENDERER
 from mint_render.registry import get_renderer
 
@@ -45,6 +48,10 @@ class RenderModel:
 
 _MODELS = (
     RenderModel(
+        "zai-org/GLM-5.3-Flash", "zai-org/GLM-5.3-Flash", "MindLab/glm53_flash",
+        ("GLM-5.3-Flash",),
+    ),
+    RenderModel(
         "Qwen/Qwen3.8-27B", "Qwen/Qwen3.8-27B", "MindLab/qwen38",
         ("qwen/qwen-3.8-27b", "qwen3.8-27b"),
     ),
@@ -53,10 +60,24 @@ _MODELS = (
         "deepseekv4_1_preserve_thinking",
         ("deepseek-ai/DeepSeek-V4.1-Flash", "deepseek/deepseek-4.1-flash", "deepseek-v4.1-flash",
          "deepseek/deepseek-v4.1-flash", "deepseek-ai/DeepSeek-V4.1-Flash:peft",
-         "deepseek-ai/DeepSeek-V4.1-Flash-1214", "accounts/fireworks/models/deepseek-v4p1-flash-1017"),
+         "deepseek-ai/DeepSeek-V4.1-Flash-1214"),
         image_chunks=True,
     ),
-    RenderModel("Qwen/Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B", QWEN4_RENDERER),
+    RenderModel(
+        "Qwen/Qwen4-35B-A3B", "Qwen/Qwen4-35B-A3B", QWEN4_RENDERER,
+    ),
+    RenderModel(
+        "meta-models/Muse-Glimmer-30B", "meta-models/Muse-Glimmer-30B", MUSE_GLIMMER_RENDERER,
+        ("muse-glimmer-30b", "muse_glimmer"),
+    ),
+    RenderModel(
+        "moonshotai/Kimi-K3", "moonshotai/Kimi-K3", KIMI_K3_RENDERER,
+        ("kimi-k3", "kimi_k3"),
+    ),
+    RenderModel(
+        "thinkingmachines/Inkling-2-Small", "thinkingmachines/Inkling-2-Small", INKLING2_RENDERER,
+        ("inkling-2-small", "inkling2"),
+    ),
     RenderModel(
         "thinkingmachines/Inkling-Small:peft:262144", "", "tml_v0",
         ("thinkingmachines/inkling-small", "inkling-small"), reasoning_in_content=True, previewable=False,
@@ -122,7 +143,7 @@ def load_model_tokenizer(model_name: str, *, tokenizer_path: str = "") -> Any:
     else:
         lock = json.loads(Path(__file__).with_name("tokenizers.lock.json").read_text())
         revision = lock[model.tokenizer]["revision"]
-        if model.renderer != QWEN4_RENDERER:
+        if model.renderer not in (QWEN4_RENDERER, KIMI_K3_RENDERER):
             return AutoTokenizer.from_pretrained(
                 model.tokenizer, revision=revision, local_files_only=True, trust_remote_code=False,
             )
@@ -130,6 +151,8 @@ def load_model_tokenizer(model_name: str, *, tokenizer_path: str = "") -> Any:
 
         source = Path(snapshot_download(model.tokenizer, revision=revision, local_files_only=True))
 
+    if model.renderer == KIMI_K3_RENDERER:
+        return KimiK3Tokenizer(source)
     if model.renderer == QWEN4_RENDERER:
         from mint_render.qwen4_tokenizer import Qwen4Tokenizer
 

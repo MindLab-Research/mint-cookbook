@@ -1121,6 +1121,9 @@ class RenderedMessage:
     stop_overlap: tinker.EncodedTextChunk | None = None
     """Tokens that overlap between stop sequence and next message's header."""
 
+    trailer: tinker.EncodedTextChunk | None = None
+    """Separator after each message, including the last. Weighted like the header."""
+
 
 class TrainOnWhat(StrEnum):
     """Enum controlling which parts of the sequence to compute loss on.
@@ -1518,6 +1521,8 @@ class Renderer(ABC):
             chunks.extend(
                 [x for x in output_chunks if not isinstance(x, tinker.EncodedTextChunk) or x.tokens]
             )
+            if rendered_message.trailer:
+                chunks.append(rendered_message.trailer)
 
         suffix_ctx = RenderContext(
             idx=len(messages),
@@ -1688,6 +1693,8 @@ class Renderer(ABC):
             # Only included for the last message.
             if is_last_message and stop_overlap_part:
                 model_input_chunks_weights += [(stop_overlap_part, int(output_has_weight))]
+            if rendered_message.trailer:
+                model_input_chunks_weights.append((rendered_message.trailer, header_weight))
 
         weights_data = [w for chunk, w in model_input_chunks_weights for _ in range(chunk.length)]
         weights_tensor = torch.tensor(weights_data)

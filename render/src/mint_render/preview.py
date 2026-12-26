@@ -182,6 +182,17 @@ def _display_parts(label: str, text: str, message: dict[str, Any], supervise_rea
     if message.get("role") != "assistant":
         return [("special" if label == "header" else "context", text)]
     reasoning = _reasoning_text(message)
+    # Match the exact source instead of splitting on reserved spellings in a reply.
+    prefix = message.get("_thinking_prefix")
+    body = message.get("reasoning_content")
+    if message.get("_atem_reasoning"):
+        prefix = ("" if supervise_reasoning else "<|start|>assistant") + " to=self<|message|>"
+        body = message["_atem_reasoning"]
+    if reasoning and body and prefix is not None and (label == "output") == supervise_reasoning:
+        if text.startswith(prefix + body):
+            tail = text[len(prefix) + len(body):]
+            return [("special", prefix), ("assistant_reasoning", body),
+                    ("assistant_content" if supervise_reasoning else "special", tail)]
     cuts = _assistant_header_cuts(text, reasoning) if label == "header" else _assistant_output_cuts(text, reasoning, supervise_reasoning)
     parts = []
     start = 0
@@ -211,6 +222,8 @@ class _Preview:
         if is_last and rendered.stop_overlap:
             text = _text([rendered.stop_overlap], self.tokenizer, self.marker)
             self.parts.append(("special", message.get("_preview_index"), text))
+        if rendered.trailer:
+            self.record_text(message, "header", self.tokenizer.decode(rendered.trailer.tokens))
 
 
 def _structured_segments(

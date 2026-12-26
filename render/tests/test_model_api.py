@@ -5,6 +5,15 @@ import mint_render
 from mint_render.models import RenderModel
 
 
+def test_muse_glimmer_model_binding():
+    model = mint_render.resolve_model("meta-models/Muse-Glimmer-30B")
+    assert model.tokenizer == model.name
+    assert model.renderer == "muse_glimmer"
+    assert mint_render.resolve_model("muse-glimmer-30b") == model
+    assert mint_render.resolve_model("muse_glimmer") == model
+    assert model in mint_render.supported_models()
+
+
 def test_qwen4_model_binding():
     model = mint_render.resolve_model("Qwen/Qwen4-35B-A3B")
     assert model.tokenizer == "Qwen/Qwen4-35B-A3B"

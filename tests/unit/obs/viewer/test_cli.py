@@ -301,8 +301,16 @@ def test_a_killed_demo_server_still_removes_its_temporary_directory(tmp_path):
 def test_the_sigterm_handler_is_restored_after_serving(demo_root, monkeypatch, capsys):
     before = signal.getsignal(signal.SIGTERM)
     seen: dict[str, object] = {}
+
+    def record_ready(*args, **kwargs):
+        if kwargs.get("flush"):
+            seen["ready"] = signal.getsignal(signal.SIGTERM)
+        print(*args, **kwargs)
+
+    monkeypatch.setattr(cli, "print", record_ready, raising=False)
     serve_once(monkeypatch, lambda url: seen.update(handler=signal.getsignal(signal.SIGTERM)))
     assert main(["--runs-dir", str(demo_root), "--port", "0", "--no-open"]) == 0
+    assert seen["ready"] is cli._terminate
     assert seen["handler"] is cli._terminate and signal.getsignal(signal.SIGTERM) == before
     with pytest.raises(KeyboardInterrupt):
         cli._terminate(signal.SIGTERM, None)
