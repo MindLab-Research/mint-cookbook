@@ -1,15 +1,14 @@
 """Check built artifacts: ``python tests/architecture/check_wheel.py <dist dir>``.
 
-The wheel holds ``mint_cookbook/`` and its metadata; the sdist holds ``src/mint_cookbook/`` and its
-metadata. Nothing from ``recipes/``, ``experiments/``, ``tests/`` or ``legacy/`` ships in either, and
-neither does the standalone ``render/`` project (``mint-render``) at the repository root. The only files
-in the wheel that are not Python are the viewer's page, style and script (``PACKAGE_ASSETS``).
+The wheel holds ``mint_cookbook/`` (pure Python files only) and its metadata; the sdist holds
+``src/mint_cookbook/`` (pure Python files only) and its metadata. Nothing from ``recipes/``,
+``experiments/``, ``tests/`` or ``legacy/`` ships in either, and neither does the standalone ``render/``
+project (``mint-render``) at the repository root.
 CI runs this on the output of ``python -m build``; ``test_packaging.py`` runs the same functions.
 """
 
 from __future__ import annotations
 
-import configparser
 import re
 import sys
 import tarfile
@@ -25,14 +24,6 @@ NEVER_SHIPPED = ("legacy", "recipes", "experiments", "tests", "docs", "examples"
 STANDALONE_RENDER_ROOT, STANDALONE_RENDER_PACKAGE = "render", "mint_render"
 WHEEL_METADATA = re.compile(r"mint_cookbook-[^/]+\.dist-info/")
 SDIST_FILES = {"README.md", "pyproject.toml", "PKG-INFO", ".gitignore"}
-# The static files of `mint-obs`: text only, in one directory. No font, no image, no data file.
-PACKAGE_ASSETS = re.compile(r"mint_cookbook/obs/viewer/static/[A-Za-z0-9_.-]+\.(html|css|js)")
-REQUIRED_STATIC = (
-    "mint_cookbook/obs/viewer/static/app.js",
-    "mint_cookbook/obs/viewer/static/index.html",
-    "mint_cookbook/obs/viewer/static/style.css",
-)
-EXPECTED_SCRIPT = ("mint-obs", "mint_cookbook.obs.viewer.cli:main")
 
 
 def wheel_names(wheel: Path) -> list[str]:
@@ -66,33 +57,20 @@ def wheel_problems(names: list[str]) -> list[str]:
     problems += [f"file from outside the package in the wheel: {name}" for name in leaked(names)]
     problems += [f"compiled file in the wheel: {name}" for name in names if name.endswith(".pyc")]
     problems += [f"non-Python file in the wheel: {name}" for name in names
-                 if name.startswith("mint_cookbook/") and not name.endswith((".py", ".pyc"))
-                 and not PACKAGE_ASSETS.fullmatch(name)]
+                 if name.startswith("mint_cookbook/") and not name.endswith((".py", ".pyc"))]
     if not any(name == "mint_cookbook/__init__.py" for name in names):
         problems.append("the wheel does not contain mint_cookbook/__init__.py")
     return problems
 
 
 def wheel_archive_problems(wheel: Path) -> list[str]:
-    """Verify required viewer static assets and the ``mint-obs`` console script entry point."""
+    """Verify the wheel declares no console script entry points."""
     problems: list[str] = []
     with zipfile.ZipFile(wheel) as archive:
         names = archive.namelist()
-        name_set = set(names)
-        missing_static = [asset for asset in REQUIRED_STATIC if asset not in name_set]
-        if missing_static:
-            problems.append(f"missing viewer static assets in the wheel: {missing_static}")
         entry_files = [n for n in names if WHEEL_METADATA.match(n) and n.endswith("/entry_points.txt")]
-        if len(entry_files) != 1:
-            problems.append(f"expected one entry_points.txt in the wheel, found {entry_files}")
-        else:
-            cp = configparser.ConfigParser()
-            cp.read_string(archive.read(entry_files[0]).decode("utf-8"))
-            cmd, target = EXPECTED_SCRIPT
-            if not cp.has_option("console_scripts", cmd):
-                problems.append(f"missing console_scripts entry {cmd!r} in {entry_files[0]}")
-            elif cp.get("console_scripts", cmd) != target:
-                problems.append(f"unexpected {cmd!r} entry point: {cp.get('console_scripts', cmd)!r}")
+        if entry_files:
+            problems.append(f"unexpected entry_points.txt in the wheel: {entry_files}")
     return problems
 
 
@@ -100,6 +78,8 @@ def sdist_problems(names: list[str]) -> list[str]:
     problems = [f"unexpected file in the sdist: {name}" for name in names
                 if not (name.startswith("src/mint_cookbook/") or name in SDIST_FILES)]
     problems += [f"file from outside the package in the sdist: {name}" for name in leaked(names)]
+    problems += [f"non-Python file in the sdist: {name}" for name in names
+                 if name.startswith("src/mint_cookbook/") and not name.endswith(".py")]
     if not names:
         problems.append("the sdist is empty")
     return problems
@@ -119,9 +99,6 @@ def main(argv: list[str]) -> int:
     for sdist in sdists:
         snames = sdist_names(sdist)
         problems += sdist_problems(snames)
-        missing_sdist = [f"src/{asset}" for asset in REQUIRED_STATIC if f"src/{asset}" not in set(snames)]
-        if missing_sdist:
-            problems.append(f"missing viewer static assets in the sdist: {missing_sdist}")
     for problem in problems:
         print(problem, file=sys.stderr)
     if not problems:

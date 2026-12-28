@@ -10,7 +10,6 @@ from __future__ import annotations
 
 import ast
 import re
-import sys
 from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
@@ -49,7 +48,8 @@ SDK_HOME = "runtime/client.py"
 # SDKs this package was never written against. A compatibility layer for one would be a second boundary.
 FOREIGN_SDKS = {"tinker", "mint"}
 # Never imported while a module loads: either optional (extras) or simply slow.
-LAZY_ONLY = SDK_MODULES | {"torch", "transformers", "numpy", "wandb", "datasets", "httpx"}
+LAZY_ONLY = SDK_MODULES | {"torch", "transformers", "numpy", "wandb", "tensorboard", "tensorboardX", "datasets",
+                           "httpx"}
 # The primitives that advance or persist a trainer. A module that calls one can hold a training step,
 # so only `runtime` (where they are defined) may name them.
 TRAINER_PRIMITIVES = {
@@ -58,15 +58,6 @@ TRAINER_PRIMITIVES = {
     "create_trainer", "create_lora_trainer_async", "create_lora_trainer_from_state_async",
 }
 TRAINER_HOME = "runtime"
-# The viewer is a leaf under `obs`: it reads what `obs` writes, and nothing imports it back.
-VIEWER = f"{PACKAGE}.obs.viewer"
-VIEWER_DIR = PACKAGE_DIR / "obs" / "viewer"
-# Its read path. `demo.py` writes synthetic runs through `RunWriter`, `export.py` writes a report outside
-# the runs directory, and `cli.py` only wires them together; these four never write anything.
-VIEWER_READ_PATH = ("store.py", "views.py", "diagnostics.py", "server.py")
-WRITES = {"write_text", "write_bytes", "writelines", "mkdir", "makedirs", "unlink", "rmdir", "rmtree", "remove",
-          "rename", "renames", "touch", "truncate", "symlink_to", "hardlink_to", "chmod", "copyfile", "copy2",
-          "move", "RunWriter", "TraceRecorder", "NamedTemporaryFile", "mkstemp", "sqlite3", "shelve", "pickle"}
 
 
 def python_files(root: Path) -> list[Path]:
@@ -268,137 +259,9 @@ def test_only_runtime_drives_a_trainer():
     assert TRAINER_PRIMITIVES <= defined | names_used((PACKAGE_DIR / TRAINER_HOME / "fake.py").read_text("utf-8"))
 
 
-# ===== The viewer =====
-
-
-def test_nothing_imports_the_viewer_back():
-    """Observation is one way: the writers (`obs/run.py`, `obs/trace.py`, `obs/metrics.py`, `obs/records.py`)
-    and every other module work without the viewer, and `obs/__init__.py` does not re-export it."""
-    offenders = [
-        f"{path.relative_to(PACKAGE_DIR).as_posix()}: {name}"
-        for path in python_files(PACKAGE_DIR) if VIEWER_DIR not in path.parents
-        for name in imported_modules(path.read_text("utf-8"), package_parts(path))
-        if name == VIEWER or name.startswith(f"{VIEWER}.")
-    ]
-    assert not offenders, f"the viewer is a leaf; nothing in the package imports it: {offenders}"
-    assert {path.name for path in python_files(VIEWER_DIR)} >= {*VIEWER_READ_PATH, "cli.py", "demo.py", "export.py"}
-
-
-def test_the_viewer_needs_only_the_standard_library_and_the_package():
-    """No web framework, no template engine, no database: `mint-obs` runs on a core install."""
-    offenders = [
-        f"{path.relative_to(PACKAGE_DIR).as_posix()}: {name}"
-        for path in python_files(VIEWER_DIR)
-        for name in imported_modules(path.read_text("utf-8"), package_parts(path))
-        if name.split(".")[0] not in sys.stdlib_module_names | {PACKAGE} or name.split(".")[0] in ("sqlite3", "dbm")
-    ]
-    assert not offenders, f"the viewer imports something outside the standard library: {offenders}"
-    reached = {name.split(".")[1] for path in python_files(VIEWER_DIR)
-               for name in imported_modules(path.read_text("utf-8"), package_parts(path))
-               if name.startswith(f"{PACKAGE}.")}
-    assert reached <= {"obs", "rl"}, f"the viewer sits in obs and follows its rule: {sorted(reached)}"
-
-
-def _checks_os_name(node: ast.AST) -> bool:
-    """Whether ``node`` references ``os.name`` (a platform guard for POSIX-only ``os.kill(pid, 0)``)."""
-    return any(isinstance(child, ast.Attribute) and isinstance(child.value, ast.Name)
-               and child.value.id == "os" and child.attr == "name" for child in ast.walk(node))
-
-
-def _guarded_by_os_name(func: ast.FunctionDef | ast.AsyncFunctionDef, call: ast.Call,
-                        parents: dict[ast.AST, ast.AST]) -> bool:
-    """True when ``call`` sits inside an ``if`` checking ``os.name``, or after a top-level early-return
-    ``if`` in ``func`` that checks ``os.name``."""
-    cur: ast.AST | None = call
-    while cur is not None and cur is not func:
-        if isinstance(cur, ast.If) and _checks_os_name(cur.test):
-            return True
-        cur = parents.get(cur)
-    for stmt in func.body:
-        if stmt.lineno >= call.lineno:
-            break
-        if (isinstance(stmt, ast.If) and _checks_os_name(stmt.test)
-                and any(isinstance(node, ast.Return) for node in stmt.body)):
-            return True
-    return False
-
-
-def viewer_kill_violations(source: str, label: str = "<source>") -> list[str]:
-    """In the viewer read path, ``os.kill`` may only ever probe with literal signal ``0`` inside a function
-    guarded by an ``os.name`` check (on Windows, ``os.kill(pid, 0)`` terminates the target process)."""
-    tree = ast.parse(source)
-    parents: dict[ast.AST, ast.AST] = {
-        child: parent for parent in ast.walk(tree) for child in ast.iter_child_nodes(parent)
-    }
-    problems: list[str] = []
-    for node in ast.walk(tree):
-        if not isinstance(node, ast.Call):
-            continue
-        name = getattr(node.func, "attr", getattr(node.func, "id", ""))
-        if name == "killpg":
-            problems.append(f"{label}:{node.lineno}: killpg() is forbidden in the viewer read path")
-            continue
-        if name != "kill":
-            continue
-        is_os_kill = (isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name)
-                      and node.func.value.id == "os")
-        if not is_os_kill:
-            problems.append(f"{label}:{node.lineno}: kill() must be called as os.kill(pid, 0)")
-            continue
-        sig = node.args[1] if len(node.args) == 2 and not node.keywords else None
-        if not (isinstance(sig, ast.Constant) and type(sig.value) is int and sig.value == 0):
-            problems.append(f"{label}:{node.lineno}: os.kill() second argument must be literal integer 0")
-            continue
-        enclosing: ast.AST | None = parents.get(node)
-        while enclosing is not None and not isinstance(enclosing, ast.FunctionDef | ast.AsyncFunctionDef):
-            enclosing = parents.get(enclosing)
-        if enclosing is None or not _guarded_by_os_name(enclosing, node, parents):
-            problems.append(f"{label}:{node.lineno}: os.kill(pid, 0) must be guarded by an os.name check")
-    return problems
-
-
-def test_viewer_kill_scanner_catches_unsafe_or_unguarded_kill():
-    bad = [
-        "def f(pid):\n    if os.name != 'posix': return None\n    os.kill(pid, 9)\n",
-        "def f(pid):\n    if os.name != 'posix': return None\n    os.kill(pid, False)\n",
-        "def f(pid, s):\n    if os.name != 'posix': return None\n    os.kill(pid, s)\n",
-        "def f(pid):\n    os.kill(pid, 0)\n",
-        "os.kill(1, 0)\n",
-        "def f(pid):\n    if os.name != 'posix': pass\n    os.kill(pid, 0)\n",
-        "def f(pid):\n    if os.name != 'posix': return None\n    os.killpg(pid, 0)\n",
-        "def f(pid):\n    if os.name != 'posix': return None\n    kill(pid, 0)\n",
-    ]
-    for source in bad:
-        assert viewer_kill_violations(source), source
-    good = [
-        "def f(pid):\n    if os.name != 'posix': return None\n    os.kill(pid, 0)\n",
-        "def f(pid):\n    if os.name == 'posix':\n        os.kill(pid, 0)\n",
-    ]
-    for source in good:
-        assert viewer_kill_violations(source) == [], source
-
-
-def test_the_viewer_read_path_opens_files_for_reading_only():
-    """The store, the views, the diagnostics and the server never write: not to the runs directory, not
-    anywhere. Every `open` they call passes the mode `"rb"`, and any `os.kill` probe is POSIX-guarded with
-    literal signal 0."""
-    for name in VIEWER_READ_PATH:
-        source = (VIEWER_DIR / name).read_text("utf-8")
-        written = sorted(names_used(source) & WRITES)
-        assert not written, f"obs/viewer/{name} names a write: {written}"
-        kill_problems = viewer_kill_violations(source, f"obs/viewer/{name}")
-        assert not kill_problems, "\n".join(kill_problems)
-        for node in ast.walk(ast.parse(source)):
-            if isinstance(node, ast.Call) and getattr(node.func, "attr", getattr(node.func, "id", "")) == "open":
-                modes = [arg.value for arg in [*node.args, *(keyword.value for keyword in node.keywords)]
-                         if isinstance(arg, ast.Constant) and isinstance(arg.value, str)]
-                assert modes == ["rb"], f"obs/viewer/{name}:{node.lineno}: open() must pass the mode rb, got {modes}"
-    opened = sum(isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "open"
-                 for node in ast.walk(ast.parse((VIEWER_DIR / "store.py").read_text("utf-8"))))
-    assert opened >= 1, "the scan no longer sees the store's open() calls"
-    probed = sum(isinstance(node, ast.Call) and getattr(node.func, "attr", "") == "kill"
-                 for node in ast.walk(ast.parse((VIEWER_DIR / "views.py").read_text("utf-8"))))
-    assert probed >= 1, "the scan no longer sees views.py's os.kill(pid, 0) probe"
+def test_no_viewer_directory_in_package():
+    """Dashboards live outside this package; `obs/` stays a lightweight writer."""
+    assert not (PACKAGE_DIR / "obs" / "viewer").exists()
 
 
 # ===== The standalone `render/` project =====

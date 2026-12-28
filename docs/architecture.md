@@ -9,7 +9,7 @@ owns it. `tests/smoke/test_sync_rl.py` is the executable manual, and `README.md`
 
 ```text
 .
-├── pyproject.toml              # one package, `mint-cookbook`, one command, `mint-obs`; the wheel ships src/mint_cookbook/ only
+├── pyproject.toml              # one package, `mint-cookbook`; the wheel ships src/mint_cookbook/ only
 ├── README.md
 ├── AGENTS.md                   # rules and red lines (CLAUDE.md is a symlink to it)
 ├── docs/
@@ -34,20 +34,11 @@ owns it. `tests/smoke/test_sync_rl.py` is the executable manual, and `README.md`
 │       ├── eval/
 │       │   └── runner.py       # evaluate_tasks, EvalSummary
 │       └── obs/
-│           ├── run.py          # RunWriter: append-only text artifacts, scrubbing, console bridge
+│           ├── run.py          # RunWriter: append-only text artifacts, scrubbing, sink fan-out, console bridge
+│           ├── sinks.py        # ObsSink, WandbSink, TensorBoardSink (opt-in, lazy imports)
 │           ├── trace.py        # Tracer, TraceRecorder, Chrome Trace export
 │           ├── metrics.py      # Metric, rollout_corr/*, train_infer_mismatch/*, critic/*, val/*
-│           ├── records.py      # rollout_row, token_audit_row: a Trajectory as one JSONL row
-│           └── viewer/         # `mint-obs`: a read-only leaf, standard library only
-│               ├── store.py        # RunStore: discovery, incremental tailing, path safety, redaction
-│               ├── views.py        # build_snapshot: KPIs, step timeline, group matrix, metric series
-│               ├── diagnostics.py  # diagnose: threshold rules over a run
-│               ├── server.py       # ViewerServer: JSON API, Host and origin checks, security headers
-│               ├── export.py       # single-file offline report, Perfetto trace file
-│               ├── demo.py         # two synthetic runs written through RunWriter and TraceRecorder
-│               ├── cli.py          # the `mint-obs` command
-│               ├── __main__.py     # python -m mint_cookbook.obs.viewer
-│               └── static/         # index.html, style.css, app.js: no build step, no remote resource
+│           └── records.py      # rollout_row, token_audit_row: a Trajectory as one JSONL row
 ├── recipes/                    # graduated: reproduced on real MinT
 │   └── README.md
 ├── experiments/                # incubator: free-form control flow
@@ -65,7 +56,6 @@ owns it. `tests/smoke/test_sync_rl.py` is the executable manual, and `README.md`
 │       ├── rl/
 │       ├── eval/
 │       └── obs/
-│           └── viewer/
 └── render/                     # mint-render: standalone sub-package; decoupled from src/mint_cookbook/ and not in the wheel
 ```
 
@@ -99,9 +89,8 @@ enforces:
   package and its own directory; an experiment may also import a graduated recipe.
 - `rl` cannot import `obs`, so `mint_cookbook.rl.rollout` declares the one tracing method it calls as a
   local structural protocol. A unit test keeps it identical to `mint_cookbook.obs.trace.Tracer`.
-- `src/mint_cookbook/obs/viewer/` is a leaf. Nothing in the package imports it, it imports the standard
-  library and `obs`/`rl` only, and its read path (`store.py`, `views.py`, `diagnostics.py`, `server.py`)
-  opens files with mode `rb` and names no write.
+- `src/mint_cookbook/obs/sinks.py` holds opt-in backends (`ObsSink`, `WandbSink`, `TensorBoardSink`)
+  with zero load-time third-party imports; standalone dashboard code lives outside the package.
 
 ## The SDK boundary
 
@@ -189,8 +178,14 @@ refuses the same mistake offline.
   its own row instead of amending a metrics row. `tail -f` and `jq` are safe on a live run.
 - `TraceRecorder` appends Chrome Trace Complete Events to `events.jsonl`; `export_chrome_trace` wraps
   them for a trace viewer. Emitters depend on the `Tracer` protocol.
-- Everything written passes through `scrub`: credential-looking keys are blanked, and the configured
-  endpoint and key are removed from free text.
+- Everything written passes through `scrub` (`is_secret_key` and `redact_text`: bare keys, bearer tokens,
+  `site=***`, URL userinfo, and configured endpoints) and flag-aware `redact_argv` for optional launch
+  `argv` before touching disk or any sink.
+- Optional `sinks` (`ObsSink` protocol in `mint_cookbook.obs.sinks`: `WandbSink`, `TensorBoardSink`) are
+  strictly opt-in; default runs write local JSONL only and never send remote traffic. Each sink receives
+  scrubbed copies, is fault-isolated (one redacted stderr warning on failure, never interrupting training),
+  and closes via three-layer idempotent finalization (terminal `status` write, `__exit__`, and weakref
+  `atexit`) with a shared timeout budget. Downstream viewers consume the JSONL files read-only.
 - An optional `service_client` mirrors metrics, summaries and logs to the MinT console (`sc.metric`,
   `sc.summary`, `sc.log`, `sc.artifact`), best effort: a failing report is noted once and never raised.
 - Metrics have one name each, slash-namespaced (`critic/rewards/mean`, `val/pass_at_1`), computed by pure
@@ -201,14 +196,6 @@ refuses the same mistake offline.
   one rollout with its outcome, tags and TITO segments (versions, token counts, truncation, where a prefix
   broke); `token_audit_row` is one segment token by token (weights, behaviour and trainer log-probabilities,
   ratios, tokens outside the MIS band, policy-version spans). Both are optional and pure.
-- `mint-obs` (`src/mint_cookbook/obs/viewer/`) reads those files and writes nothing to a runs directory:
-  `mint-obs --runs-dir <dir>` serves one run or a directory of runs, `mint-obs --demo` writes two synthetic
-  runs to a temporary directory first, `--export-html` and `--export-perfetto` write a single-file report
-  and a Chrome Trace file elsewhere. It tails files by byte offset in fixed-size blocks, ignores a
-  half-written last line, and starts over when a file is truncated or replaced. It binds `127.0.0.1`,
-  refuses a foreign `Host` or a cross-site request, sends a strict Content-Security-Policy (the offline
-  report runs its one script by SHA-256 hash), and redacts credential-looking text again on display.
-  Python computes every number; the page only draws, and escapes every value of a run it inserts.
 
 ## Two orthogonal axes
 

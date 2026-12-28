@@ -1,7 +1,8 @@
 """Rows for ``rollouts.jsonl`` and ``token_audit.jsonl``: pure functions of a ``Trajectory``.
 
 ``RunWriter.log_rollout`` and ``RunWriter.log_token_audit`` take any mapping. These two functions give that
-mapping one shape, the one ``mint_cookbook.obs.viewer`` reads, so a recipe does not invent its own:
+mapping one shape, the standard JSONL contract consumed by downstream tools and dashboards, so a recipe does
+not invent its own:
 
 - ``rollout_row``: one episode. Identifiers, the three-state outcome, sizes, and its TITO segments, each
   with its turns, policy versions, truncation and, from the second segment on, where its prompt stopped

@@ -136,8 +136,8 @@ def test_guard_scans_the_whole_live_tree():
                      "src/mint_cookbook/obs/run.py", "recipes/README.md", "experiments/README.md",
                      "docs/architecture.md", "README.md", "pyproject.toml",
                      "tests/smoke/test_sync_rl.py", "tests/architecture/test_pii_guard.py",
-                     "src/mint_cookbook/obs/viewer/static/index.html", "src/mint_cookbook/obs/viewer/static/style.css",
-                     "src/mint_cookbook/obs/viewer/static/app.js", "src/mint_cookbook/obs/viewer/demo.py"):
+                     "src/mint_cookbook/obs/trace.py", "src/mint_cookbook/obs/records.py",
+                     "src/mint_cookbook/obs/sinks.py"):
         assert required in names
     assert not [name for name in names if name.startswith("legacy/")], "no legacy tree exists in v2"
 

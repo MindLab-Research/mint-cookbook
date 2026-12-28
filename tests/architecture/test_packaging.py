@@ -24,9 +24,6 @@ HEAVY = {"torch", "transformers", "wandb", "hydra-core", "datasets", "mcp", "ope
 SDIST_EXCLUDED = {"recipes", "experiments", "tests", "legacy", "/render"}
 CI_WORKFLOW = REPO_ROOT.parent / ".github" / "workflows" / "cookbook-ci.yml"
 CHECK_WHEEL = Path(__file__).with_name("check_wheel.py")
-# The viewer's static files: the only directory in the package without an `__init__.py`.
-ASSET_DIR = PACKAGE_DIR / "obs" / "viewer" / "static"
-ASSETS = ["app.js", "index.html", "style.css"]
 
 _spec = importlib.util.spec_from_file_location("check_wheel", CHECK_WHEEL)
 check_wheel = importlib.util.module_from_spec(_spec)
@@ -71,12 +68,10 @@ def test_optional_stacks_live_in_extras():
     assert not [name for name, requirements in extras.items() if not requirements], "no empty extras"
 
 
-def test_the_package_declares_one_command_the_read_only_viewer():
-    """Recipes are run as scripts from their own directories. The one entry point is the viewer, which
-    only reads run directories."""
-    assert PYPROJECT["project"]["scripts"] == {"mint-obs": "mint_cookbook.obs.viewer.cli:main"}
+def test_the_package_declares_no_console_scripts():
+    """Recipes are run as scripts from their own directories; dashboards live outside this package."""
+    assert "scripts" not in PYPROJECT["project"]
     assert "gui-scripts" not in PYPROJECT["project"] and "entry-points" not in PYPROJECT["project"]
-    assert (ASSET_DIR.parent / "cli.py").is_file() and (ASSET_DIR.parent / "__main__.py").is_file()
 
 
 def test_root_pytest_collects_tests_and_never_legacy():
@@ -108,12 +103,10 @@ def test_ci_lints_tests_builds_and_checks_the_wheel_offline():
         "'3.12'",
         "uv lock --offline --check",
         "uv sync --extra dev --frozen",
-        "node --version",
         "uv run --frozen ruff check .",
         "uv run --frozen pytest",
         "python -m build --no-isolation",
         "tests/architecture/check_wheel.py",
-        "mint-obs --demo --export-html",
     ):
         assert needle in joined, f"cookbook-ci.yml missing required step or setting: {needle!r}"
     for trigger in ("mint-cookbook/**", ".github/workflows/cookbook-ci.yml"):
@@ -133,20 +126,16 @@ def test_every_package_directory_is_importable():
     missing = [
         path.relative_to(REPO_ROOT).as_posix()
         for path in [PACKAGE_DIR, *PACKAGE_DIR.rglob("*")]
-        if path.is_dir() and path.name != "__pycache__" and path != ASSET_DIR and not (path / "__init__.py").is_file()
+        if path.is_dir() and path.name != "__pycache__" and not (path / "__init__.py").is_file()
     ]
     assert not missing, f"missing __init__.py (the sub-package would not ship): {missing}"
 
 
-def test_the_only_files_that_are_not_python_are_the_viewer_page_style_and_script():
-    """No font, image, database or data file in the package: three text files, read with `importlib.resources`."""
+def test_the_package_ships_python_files_only():
+    """No static assets, fonts, images, databases or data files live under src/mint_cookbook/."""
     others = sorted(path.relative_to(PACKAGE_DIR).as_posix() for path in PACKAGE_DIR.rglob("*")
                     if path.is_file() and "__pycache__" not in path.parts and path.suffix != ".py")
-    assert others == [f"obs/viewer/static/{name}" for name in ASSETS]
-    assert sorted(path.name for path in ASSET_DIR.iterdir()) == ASSETS, "no __init__.py: this directory holds no code"
-    for name in ASSETS:
-        text = (ASSET_DIR / name).read_bytes().decode("utf-8")  # text, and valid UTF-8
-        assert text.strip() and "\x00" not in text and "base64," not in text and "@font-face" not in text
+    assert others == []
 
 
 def test_the_lock_file_resolves_from_the_public_index_only():
@@ -173,14 +162,14 @@ def test_checker_accepts_a_clean_wheel_and_reports_each_kind_of_leak():
     assert check_wheel.sdist_problems(["src/mint_cookbook/__init__.py", "pyproject.toml", "PKG-INFO"]) == []
     assert len(check_wheel.sdist_problems(["src/mint_cookbook/__init__.py", "legacy/README.md"])) == 2
     assert check_wheel.sdist_problems([]) == ["the sdist is empty"]
-    # The viewer's three text files ship; nothing else that is not Python does, wherever it sits.
-    static = [f"mint_cookbook/obs/viewer/static/{name}" for name in ASSETS]
-    assert check_wheel.wheel_problems([*clean, *static]) == []
-    for extra in ("mint_cookbook/obs/viewer/static/font.woff2", "mint_cookbook/obs/viewer/static/logo.png",
-                  "mint_cookbook/obs/viewer/static/logo.svg", "mint_cookbook/obs/viewer/static/data.json",
-                  "mint_cookbook/obs/viewer/static/vendor/lib.js", "mint_cookbook/obs/viewer/static/app.js.map",
-                  "mint_cookbook/obs/viewer/blocks.bin", "mint_cookbook/obs/viewer/runs.sqlite",
-                  "mint_cookbook/obs/static/app.js", "mint_cookbook/rl/page.html"):
+    # Nothing that is not Python ships inside the package, wherever it sits.
+    for extra in ("mint_cookbook/obs/viewer/static/app.js", "mint_cookbook/obs/viewer/static/index.html",
+                  "mint_cookbook/obs/viewer/static/style.css", "mint_cookbook/obs/viewer/static/font.woff2",
+                  "mint_cookbook/obs/viewer/static/logo.png", "mint_cookbook/obs/viewer/static/logo.svg",
+                  "mint_cookbook/obs/viewer/static/data.json", "mint_cookbook/obs/viewer/static/vendor/lib.js",
+                  "mint_cookbook/obs/viewer/static/app.js.map", "mint_cookbook/obs/viewer/blocks.bin",
+                  "mint_cookbook/obs/viewer/runs.sqlite", "mint_cookbook/obs/static/app.js",
+                  "mint_cookbook/rl/page.html"):
         assert any("non-Python file" in problem for problem in check_wheel.wheel_problems([*clean, extra])), extra
     # The standalone `render/` project never ships; the package's own `render` module always does.
     own = ["mint_cookbook/render/__init__.py", "mint_cookbook/render/chat.py"]
@@ -249,17 +238,16 @@ def test_wheel_contains_every_module(artifacts):
     assert {"mint_cookbook/runtime/client.py", "mint_cookbook/runtime/protocols.py"} <= expected
 
 
-def test_both_artifacts_carry_the_viewer_static_files_and_the_wheel_its_command(dist, artifacts):
-    assert {f"mint_cookbook/obs/viewer/static/{name}" for name in ASSETS} <= set(artifacts["wheel"])
-    assert {f"src/mint_cookbook/obs/viewer/static/{name}" for name in ASSETS} <= set(artifacts["sdist"])
-    not_python = sorted(name for name in artifacts["wheel"] if name.startswith("mint_cookbook/")
-                        and not name.endswith(".py"))
-    assert not_python == [f"mint_cookbook/obs/viewer/static/{name}" for name in ASSETS]
+def test_both_artifacts_carry_only_python_under_the_package_and_no_entry_points(dist, artifacts):
+    not_python_wheel = sorted(name for name in artifacts["wheel"] if name.startswith("mint_cookbook/")
+                              and not name.endswith(".py"))
+    not_python_sdist = sorted(name for name in artifacts["sdist"] if name.startswith("src/mint_cookbook/")
+                              and not name.endswith(".py"))
+    assert not_python_wheel == []
+    assert not_python_sdist == []
     with zipfile.ZipFile(next(dist.glob("*.whl"))) as archive:
-        entry_points = archive.read(next(n for n in archive.namelist() if n.endswith("entry_points.txt"))).decode()
-        for name in ASSETS:  # byte for byte what the checkout holds
-            assert archive.read(f"mint_cookbook/obs/viewer/static/{name}") == (ASSET_DIR / name).read_bytes()
-    assert entry_points.split() == ["[console_scripts]", "mint-obs", "=", "mint_cookbook.obs.viewer.cli:main"]
+        entry_files = [n for n in archive.namelist() if n.endswith("entry_points.txt")]
+    assert entry_files == []
 
 
 def test_the_checker_script_passes_on_the_built_artifacts(dist):
@@ -285,10 +273,9 @@ def test_installed_wheel_imports_away_from_the_checkout_and_declares_the_sdk(dis
         "from mint_cookbook.runtime import FakeServiceClient\n"
         "from mint_cookbook.rl.algo import build_rl_datums\n"
         "from mint_cookbook.eval import evaluate_tasks\n"
-        "from mint_cookbook.obs import RunWriter\n"
-        "from mint_cookbook.obs.viewer.server import static_text\n"
-        "assert all(static_text(name) for name in ('index.html', 'style.css', 'app.js'))\n"
+        "from mint_cookbook.obs import RunWriter, TraceRecorder\n"
         "assert 'mind_recursive' not in sys.modules\n"
+        "assert 'wandb' not in sys.modules and 'tensorboard' not in sys.modules\n"
         "print(mint_cookbook.__file__)\n"
     )
     result = subprocess.run([sys.executable, "-c", code], cwd=tmp_path, capture_output=True, text=True, timeout=60)

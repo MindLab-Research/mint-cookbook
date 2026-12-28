@@ -7,7 +7,6 @@ single-call primitives. It holds no training loop. A loop is the flat code below
 ```sh
 uv sync --extra dev                    # mind-recursive and the dev tools, from PyPI
 uv run ruff check . && uv run pytest   # offline: no credentials, no MinT endpoint
-uv run mint-obs --demo                 # read-only run viewer on 127.0.0.1 (your runs: --runs-dir <dir>)
 ```
 
 ## One synchronous RL step
@@ -76,7 +75,7 @@ On real MinT, export `MIND_RECURSIVE_API_KEY` (and `MIND_RECURSIVE_BASE_URL` for
 
 | Path | Purpose |
 | --- | --- |
-| `src/mint_cookbook/` | the package (`runtime`, `render`, `rl`, `eval`, `obs`); the only thing in the wheel. `src/mint_cookbook/render/` is its light renderer protocol with `HFChatRenderer` and `SimpleTextRenderer`: no heavy core dependency. `src/mint_cookbook/obs/viewer/` is `mint-obs`, a local dashboard (standard library only) that reads the run directories `RunWriter` writes and never writes to them |
+| `src/mint_cookbook/` | the package (`runtime`, `render`, `rl`, `eval`, `obs`); the only thing in the wheel. `src/mint_cookbook/render/` is its light renderer protocol with `HFChatRenderer` and `SimpleTextRenderer`: no heavy core dependency. `src/mint_cookbook/obs/` writes scrubbed append-only JSONL by default with opt-in `WandbSink` and `TensorBoardSink` backends |
 | `render/` | `mint-render`, a standalone package maintained independently with its own `render/pyproject.toml` and lock file: model-family renderers (GLM5.2/5.3, DeepSeek-V4.1, Qwen3.5/3.8/4) and contract tests. Decoupled from `src/mint_cookbook/` and not shipped in the `mint-cookbook` wheel |
 | `recipes/` | graduated recipes, reproduced on real MinT; rules in `recipes/README.md` |
 | `experiments/` | incubator, free-form control flow; rules in `experiments/README.md` |

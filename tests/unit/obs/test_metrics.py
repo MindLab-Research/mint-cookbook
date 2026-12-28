@@ -303,6 +303,6 @@ def test_every_metric_key_is_slash_namespaced_and_there_is_no_alias_module():
                                                   "train_infer_mismatch", "val"}
     package_dir = Path(obs_package.__file__).parent
     assert sorted(path.name for path in package_dir.glob("*.py")) == ["__init__.py", "metrics.py", "records.py",
-                                                                      "run.py", "trace.py"]
+                                                                      "run.py", "sinks.py", "trace.py"]
     assert not (package_dir / "metrics").is_dir()
     assert not hasattr(metrics_module, "ALIASES") and not hasattr(metrics_module, "SHORT_KEYS")

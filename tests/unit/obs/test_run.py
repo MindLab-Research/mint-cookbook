@@ -2,16 +2,32 @@
 
 from __future__ import annotations
 
+import gc
 import inspect
 import json
 import os
 import re
 import socket
+import sys
+import threading
 
 import pytest
 
 from mint_cookbook.obs import run as run_module
-from mint_cookbook.obs.run import OutputExistsError, RunWriter, local_host_id, metric_line, redact, scrub
+from mint_cookbook.obs.run import (
+    ERROR_CHARS,
+    MAX_ARGV_ITEM_CHARS,
+    MAX_ARGV_ITEMS,
+    OutputExistsError,
+    RunWriter,
+    is_secret_key,
+    local_host_id,
+    metric_line,
+    redact,
+    redact_argv,
+    redact_text,
+    scrub,
+)
 from mint_cookbook.runtime.fake import FakeServiceClient
 
 
@@ -341,3 +357,383 @@ def test_the_writer_returns_nothing_a_loop_could_branch_on(tmp_path):
     public = sorted(name for name in vars(RunWriter) if not name.startswith("_"))
     assert public == ["log", "log_checkpoint", "log_eval", "log_metrics", "log_rollout", "log_token_audit",
                       "write_run", "write_summary"]
+
+
+# ===== Redact text, argv & truncation ordering =====
+
+
+def _userinfo_url(user: str, pw: str, host: str, path: str = "") -> str:
+    return "https" + "://" + f"{user}:{pw}" + "@" + host + path
+
+
+def test_redact_text_blanks_keys_site_env_and_url_userinfo(monkeypatch):
+    monkeypatch.setenv("MIND_RECURSIVE_BASE_URL", "https://endpoint.test")
+    bare_sk = "sk" + "-" + "AbCdEfGhIjKlMnOpQr"
+    bare_ghp = "ghp" + "-" + "1234567890abcdef12"
+    bearer = "Bearer" + " " + "xyz1234567890abcdefg"
+    env_assign = "MIND_RECURSIVE_" + "API_KEY" + "=" + "plainsecretval"
+    mint_assign = "MINT_" + "BASE_URL=http://legacy.test/v1"
+    wandb_assign = "WANDB_" + "API_KEY" + "=" + "wandbsecretval"
+    userinfo = _userinfo_url("alice", "s3cret", "api.test", "/v1")
+    raw = (
+        f"fail {bare_sk} {bare_ghp} {bearer} site=secret.test site=\"quoted.test\" "
+        f"{env_assign} {mint_assign} {wandb_assign} {userinfo} https://endpoint.test/run"
+    )
+    cleaned = redact_text(raw)
+    for forbidden in (bare_sk, bare_ghp, "xyz1234567890abcdefg", "secret.test", "quoted.test",
+                      "plainsecretval", "legacy.test", "wandbsecretval", "alice:s3cret", "endpoint.test"):
+        assert forbidden not in cleaned, (forbidden, cleaned)
+    assert "site=***" in cleaned
+    assert "https://***@api.test/v1" in cleaned
+
+
+def test_exit_redacts_before_truncating_at_error_chars_boundary(tmp_path):
+    prefix = "x" * (ERROR_CHARS - 9) + " "
+    secret_tail = "site=boundary.secret.test/hidden"
+    with pytest.raises(RuntimeError):
+        with RunWriter(tmp_path):
+            raise RuntimeError(prefix + secret_tail)
+    error = run_json(tmp_path)["error"]
+    assert "boundary" not in error and "secret.test" not in error
+    assert error.endswith("site=***")
+
+
+def test_log_and_report_consistently_redact_site_and_url_userinfo(tmp_path, capsys):
+    relay_api = _userinfo_url("bob", "pw99", "relay.test", "/api")
+    relay_x = _userinfo_url("bob", "pw99", "relay.test", "/x")
+    relay_y = _userinfo_url("bob", "pw99", "relay.test", "/y")
+
+    class FailingBridge:
+        def metric(self, metrics, *, step, stage=None):
+            raise RuntimeError(f"bridge failed site=internal.test {relay_api}")
+
+        def log(self, message, *, level="info", step=None):
+            self.last_log = message
+
+    # Without service_client -> stderr
+    RunWriter(tmp_path / "stderr").log(f"ping site=internal.test {relay_x}")
+    err = capsys.readouterr().err
+    assert "internal.test" not in err and "bob:pw99" not in err
+    assert "site=***" in err and "https://***@relay.test/x" in err
+
+    # With service_client -> log + bridge failure warning both redacted
+    bridge = FailingBridge()
+    writer = RunWriter(tmp_path / "bridge", service_client=bridge)
+    writer.log(f"hello site=internal.test {relay_y}")
+    assert "internal.test" not in bridge.last_log and "bob:pw99" not in bridge.last_log
+    assert "site=***" in bridge.last_log and "https://***@relay.test/y" in bridge.last_log
+
+    writer.log_metrics({"loss": 1.0}, step=1)
+    bridge_err = capsys.readouterr().err
+    assert "internal.test" not in bridge_err and "bob:pw99" not in bridge_err
+    assert "site=***" in bridge_err and "https://***@relay.test/api" in bridge_err
+
+
+def test_redact_argv_covers_all_four_forms_positive_secrets_negative_ml_flags_and_bounds():
+    assert is_secret_key("token") is True
+    assert scrub({"token": "abc", "custom_service_token": "xyz", "Authorization": "b"}) == {
+        "token": "***",
+        "custom_service_token": "***",
+        "Authorization": "***",
+    }
+    assert redact_argv(["train.py", "--token", "plain-secret"]) == ["train.py", "--token", "***"]
+
+    positive_flags = [
+        "--token", "--api-key", "--service-token", "--custom-service-token", "--mint-token",
+        "--auth-token", "--wandb-api-key", "--hf-token", "--bearer-token", "--password",
+    ]
+    negative_ml_flags = [
+        ("--max-tokens", "4096"),
+        ("--min-tokens", "16"),
+        ("--fb-max-tokens", "8192"),
+        ("--max-new-tokens", "1024"),
+        ("--token-reduction", "token_mean"),
+        ("--log-token-audit", None),
+        ("--no-log-token-audit", None),
+        ("--topk-sample-logprobs", "4"),
+        ("--eos-token", "<|endoftext|>"),
+        ("--bos-token", "<|begin|>"),
+        ("--pad-token", "<|pad|>"),
+        ("--stop-token", "151645"),
+        ("--special-tokens", "true"),
+        ("--prompt-tokens", "512"),
+    ]
+    for flag in positive_flags:
+        norm = flag.lstrip("-").replace("-", "_")
+        assert is_secret_key(norm), flag
+        assert redact_argv(["train.py", f"{flag}=plain-val"]) == ["train.py", f"{flag}=***"]
+        assert redact_argv(["train.py", flag, "plain-val"]) == ["train.py", flag, "***"]
+        assert redact_argv(["train.py", flag, "--next-flag"]) == ["train.py", flag, "--next-flag"]
+
+    ml_argv = ["train.py"]
+    for flag, val in negative_ml_flags:
+        norm = flag.lstrip("-").replace("-", "_")
+        assert not is_secret_key(norm), flag
+        if val is None:
+            ml_argv.append(flag)
+        else:
+            ml_argv.extend([flag, val, f"{flag}={val}"])
+    assert redact_argv(ml_argv) == ml_argv
+
+    # Form C (KEY=val) and Form D (positional URL userinfo, site=, bare key)
+    bare_key = "sk" + "-" + "abcdef1234567890"
+    mixed = [
+        "SERVICE_AUTH_" + "TOKEN=mysecret",
+        "WANDB_" + "API_KEY=wsecret",
+        "MIND_RECURSIVE_" + "BASE_URL=https://mint.test",
+        "MINT_" + "BASE_URL=https://direct.test",
+        "SAFE_VAR=hello",
+        "train.py",
+        _userinfo_url("user", "pass", "host.test", "/v1"),
+        "site=internal.test",
+        bare_key,
+    ]
+    cleaned = redact_argv(mixed)
+    assert cleaned[:5] == [
+        "SERVICE_AUTH_" + "TOKEN=***",
+        "WANDB_" + "API_KEY=***",
+        "MIND_RECURSIVE_" + "BASE_URL=***",
+        "MINT_" + "BASE_URL=***",
+        "SAFE_VAR=hello",
+    ]
+    assert cleaned[5:] == ["train.py", "https://***@host.test/v1", "site=***", "***"]
+
+    # Bounds: <= 256 items and <= 2048 chars per item
+    many = [f"arg-{i}" for i in range(MAX_ARGV_ITEMS + 20)]
+    clipped_list = redact_argv(many)
+    assert len(clipped_list) == MAX_ARGV_ITEMS and clipped_list[-1] == "<truncated>"
+
+    huge = "a" * (MAX_ARGV_ITEM_CHARS + 500) + " site=tail.secret.test"
+    clipped_item = redact_argv(["train.py", huge])[1]
+    assert len(clipped_item) == MAX_ARGV_ITEM_CHARS and clipped_item.endswith("<truncated>")
+    assert "tail.secret.test" not in clipped_item
+
+
+def test_run_writer_intercepts_argv_in_init_and_write_run(tmp_path):
+    RunWriter(tmp_path / "init_argv", argv=["train.py", "--api-key", "plain-secret", "--max-tokens", "2048"])
+    assert run_json(tmp_path / "init_argv")["argv"] == ["train.py", "--api-key", "***", "--max-tokens", "2048"]
+
+    writer2 = RunWriter(tmp_path / "write_argv")
+    assert "argv" not in run_json(tmp_path / "write_argv")
+    writer2.write_run(argv=["train.py", "--api-key", "plain-secret", "--service-token", "tok123"])
+    assert run_json(tmp_path / "write_argv")["argv"] == [
+        "train.py", "--api-key", "***", "--service-token", "***"
+    ]
+
+
+# ===== Multi-backend sinks, dual-subclass lifecycle & fault isolation =====
+
+
+class _RecordingSink:
+    def __init__(self, name: str = "rec"):
+        self.name = name
+        self.events: list[tuple[str, object]] = []
+
+    def on_run(self, run_meta):
+        self.events.append(("on_run", run_meta))
+
+    def on_metrics(self, row, *, step, stage="training"):
+        self.events.append(("on_metrics", (step, stage, row)))
+
+    def on_eval(self, row, *, step, stage="evaling"):
+        self.events.append(("on_eval", (step, stage, row)))
+
+    def on_rollout(self, row):
+        self.events.append(("on_rollout", row))
+
+    def on_token_audit(self, row):
+        self.events.append(("on_token_audit", row))
+
+    def on_checkpoint(self, row, *, artifact_type=None):
+        self.events.append(("on_checkpoint", (artifact_type, row)))
+
+    def on_summary(self, scalars):
+        self.events.append(("on_summary", scalars))
+
+    def on_log(self, message, *, level="info", step=None):
+        self.events.append(("on_log", (level, step, message)))
+
+    def flush(self, timeout_s=5.0):
+        self.events.append(("flush", timeout_s))
+
+    def finish(self, *, status="finished", error=None):
+        self.events.append(("finish", (status, error)))
+
+
+def test_context_manager_and_bypassing_subclasses_finish_sinks_idempotently(tmp_path):
+    # Normal context manager: Layer 1 (terminal status) + Layer 2 (finally) -> flush/finish called ONCE
+    sink = _RecordingSink("ctx")
+    with RunWriter(tmp_path / "ctx", sinks=[sink]) as writer:
+        writer.log_metrics({"loss": 0.5}, step=1)
+        writer.write_summary(best=0.9)
+    assert [name for name, _ in sink.events].count("flush") == 1
+    assert [name for name, _ in sink.events].count("finish") == 1
+    assert ("finish", ("finished", None)) in sink.events
+
+    # Subclass 1: skips super().__init__ (like _InPlaceRunWriter)
+    class _InPlaceSubclass(RunWriter):
+        def __init__(self, output_dir, sink_obj):
+            self.output_dir = output_dir
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            self._service_client = None
+            self._bridge_warned = False
+            self._lock = threading.Lock()
+            self._host_id = local_host_id()
+            self._run = {"status": "finished"}
+            self._sinks = (sink_obj,)
+            self._sinks_finished = True
+            self.write_run(status="running", resume_count=1)
+
+    # Subclass 2: bypasses super().__exit__ (like _SanitizingRunWriter)
+    class _BypassExitSubclass(_InPlaceSubclass):
+        def __exit__(self, exc_type, exc, traceback):
+            if exc is not None:
+                self.write_run(status="failed", error=f"{type(exc).__name__}: {exc}", ended_at="2026-12-27T00:00:00Z")
+            else:
+                self.write_run(status="finished", ended_at="2026-12-27T00:00:00Z")
+
+    sub_sink = _RecordingSink("sub")
+    with pytest.raises(ValueError, match="boom"):
+        with _BypassExitSubclass(tmp_path / "sub", sub_sink) as sub_writer:
+            assert sub_writer._sinks_finished is False  # status="running" reset it
+            sub_writer.log_metrics({"loss": 0.25}, step=2)
+            raise ValueError("boom site=secret.test")
+    assert [name for name, _ in sub_sink.events].count("flush") == 1
+    assert [name for name, _ in sub_sink.events].count("finish") == 1
+    finish_payload = next(val for name, val in sub_sink.events if name == "finish")
+    assert finish_payload[0] == "failed" and "secret.test" not in finish_payload[1] and "site=***" in finish_payload[1]
+
+
+def test_atexit_safety_net_is_weakref_and_only_registered_when_sinks_present(tmp_path, monkeypatch):
+    registered = []
+    unregistered = []
+    monkeypatch.setattr(run_module.atexit, "register", lambda fn: registered.append(fn) or fn)
+    monkeypatch.setattr(run_module.atexit, "unregister", lambda fn: unregistered.append(fn))
+
+    # No sinks -> no atexit registration
+    RunWriter(tmp_path / "no_sinks")
+    assert registered == []
+
+    # With sink -> registered once, unregistered on terminal finish, and does not keep writer alive
+    sink = _RecordingSink("weak")
+    writer = RunWriter(tmp_path / "with_sink", sinks=[sink])
+    assert len(registered) == 1
+    cb = registered[0]
+    del writer
+    gc.collect()
+    cb()  # dead weakref -> no-op, does not raise
+    assert [name for name, _ in sink.events].count("finish") == 0
+
+    sink2 = _RecordingSink("atexit_run")
+    writer2 = RunWriter(tmp_path / "atexit_run", sinks=[sink2])
+    assert len(registered) == 2
+    registered[1]()  # simulates process exit without context manager
+    assert [name for name, _ in sink2.events].count("finish") == 1
+    assert registered[1] in unregistered
+    del writer2
+
+
+def test_sink_fault_isolation_warns_once_redacted_and_never_breaks_local_or_sibling(tmp_path, capsys):
+    class _BrokenSink:
+        name = "broken"
+
+        def on_run(self, run_meta):
+            raise RuntimeError(f"broken site=internal.test {_userinfo_url('u', 'p', 'host.test', '/x')}")
+
+        def on_metrics(self, row, *, step, stage="training"):
+            raise RuntimeError("still broken")
+
+        def flush(self, timeout_s=5.0):
+            raise RuntimeError("flush broken")
+
+        def finish(self, *, status="finished", error=None):
+            raise RuntimeError("finish broken")
+
+    healthy = _RecordingSink("healthy")
+    with RunWriter(tmp_path, sinks=[_BrokenSink(), healthy]) as writer:
+        writer.log_metrics({"loss": 1.2, "api_key": "secret-val"}, step=1)
+        writer.log_eval({"acc": 0.8}, step=1)
+    assert rows(tmp_path / "metrics.jsonl") == [{"step": 1, "loss": 1.2, "api_key": "***"}]
+    metric_event = next(val for name, val in healthy.events if name == "on_metrics")
+    assert metric_event[2]["api_key"] == "***"  # sinks receive scrubbed copies
+    assert [name for name, _ in healthy.events].count("finish") == 1
+    err = capsys.readouterr().err
+    assert err.count("sink 'broken' failed") == 1
+    assert "internal.test" not in err and "u:p@" not in err and "site=***" in err
+
+
+def test_default_writer_has_no_implicit_remote_sinks_even_when_env_vars_set(tmp_path, monkeypatch):
+    monkeypatch.setenv("WANDB_API_KEY", "wandb-test-placeholder")
+    monkeypatch.setenv("OBS_BACKEND_URL", "http://localhost:9")
+    monkeypatch.setenv("OBS_AUTH_TOKEN", "obs-test-placeholder")
+    with RunWriter(tmp_path) as writer:
+        assert writer._sinks == ()
+        writer.log_metrics({"loss": 0.5}, step=1)
+    assert "wandb" not in sys.modules and "tensorboard" not in sys.modules
+    assert rows(tmp_path / "metrics.jsonl") == [{"step": 1, "loss": 0.5}]
+
+
+def test_bare_in_place_subclass_without_sink_attributes_has_no_attribute_error(tmp_path):
+    """Mirrors ``_InPlaceRunWriter``: skips ``super().__init__`` and never sets ``_sinks``/``_sink_warned``/
+    ``_sinks_finished``."""
+
+    class _BareInPlaceRunWriter(RunWriter):
+        def __init__(self, output_dir):
+            self.output_dir = output_dir
+            self.output_dir.mkdir(parents=True, exist_ok=True)
+            self._service_client = None
+            self._bridge_warned = False
+            self._lock = threading.Lock()
+            self._host_id = local_host_id()
+            self._run = {"status": "finished"}
+            self.resume_count = 1
+
+    writer = _BareInPlaceRunWriter(tmp_path / "bare")
+    assert not hasattr(writer, "_sinks")
+    assert not hasattr(writer, "_sink_warned")
+    assert not hasattr(writer, "_sinks_finished")
+    writer.write_run(status="running", resume_count=1, sinks=[])
+    writer.log_metrics({"loss": 0.75}, step=1)
+    writer.write_summary(best=0.8)
+    writer.write_run(status="finished")
+    assert rows(tmp_path / "bare" / "metrics.jsonl") == [{"step": 1, "loss": 0.75}]
+    assert run_json(tmp_path / "bare")["status"] == "finished"
+
+
+def test_finish_sinks_shares_total_timeout_budget_and_preserves_two_arg_finish_compat(tmp_path):
+    import time as _time
+
+    class _BudgetAwareSink:
+        name = "budget"
+
+        def __init__(self):
+            self.flush_timeout: float | None = None
+            self.finish_timeout: float | None = None
+
+        def flush(self, timeout_s: float = 5.0):
+            self.flush_timeout = timeout_s
+            _time.sleep(0.12)
+
+        def finish(self, *, status: str = "finished", error: str | None = None, timeout_s: float = 5.0):
+            del status, error
+            self.finish_timeout = timeout_s
+
+    class _TwoArgSink:
+        name = "two_arg"
+
+        def __init__(self):
+            self.finished_with = None
+
+        def flush(self, timeout_s: float = 5.0):
+            del timeout_s
+
+        def finish(self, *, status: str = "finished", error: str | None = None):
+            self.finished_with = (status, error)
+
+    budget_sink = _BudgetAwareSink()
+    two_arg = _TwoArgSink()
+    writer = RunWriter(tmp_path / "budget", sinks=[budget_sink, two_arg])
+    writer._finish_sinks(status="finished", timeout_s=0.25)
+    assert budget_sink.flush_timeout is not None and budget_sink.flush_timeout <= 0.25
+    assert budget_sink.finish_timeout is not None and budget_sink.finish_timeout < 0.20
+    assert two_arg.finished_with == ("finished", None)

@@ -57,7 +57,6 @@ These rules are absolute. If a task appears to require breaking one, stop and as
 | Path | Purpose |
 | --- | --- |
 | `src/mint_cookbook/` | the package: `runtime`, `render`, `rl`, `eval`, `obs`. The only thing in the wheel |
-| `src/mint_cookbook/obs/viewer/` | `mint-obs`: the local read-only run viewer, and the package's only command |
 | `render/` | `mint-render`: a standalone sub-package maintained independently with its own lock file. Not part of `mint-cookbook` |
 | `recipes/` | graduated recipes, reproduced on real MinT (`recipes/README.md`) |
 | `experiments/` | incubator, free-form control flow (`experiments/README.md`) |
@@ -68,7 +67,6 @@ These rules are absolute. If a task appears to require breaking one, stop and as
 uv sync --extra dev    # mind-recursive and the dev tools, from PyPI
 uv run ruff check .
 uv run pytest          # offline: no credentials, no MinT endpoint
-uv run mint-obs --demo # read-only run viewer on 127.0.0.1 (your runs: --runs-dir <dir>)
 ```
 
 ## Two things are called `render`
@@ -112,30 +110,16 @@ Dependencies inside the package point one way: `runtime` and `render` import not
 package, `rl` imports those two, `obs` imports `rl`, `eval` imports all four.
 `tests/architecture/test_layering.py` enforces this table and `docs/architecture.md` repeats it.
 
-## The viewer (`mint-obs`)
+## Observation and multi-backend sinks
 
-- `src/mint_cookbook/obs/viewer/` is a read-only leaf under `obs`. Nothing in the package imports it, and
-  `obs/run.py`, `obs/trace.py`, `obs/metrics.py` and `obs/records.py` work without it.
-- It never writes to a runs directory. `store.py`, `views.py`, `diagnostics.py` and `server.py` open files
-  with mode `rb` only; `demo.py` writes its synthetic runs through `RunWriter`, and `export.py` refuses an
-  output path inside the runs directory.
-- It consumes the append-only text files `RunWriter` and `TraceRecorder` write. Do not add a binary side
-  file, an in-place rewrite or a database for it: a new field is a new optional key in a JSONL row, written
-  through `scrub`. The row schemas live in `obs/records.py` (`rollout_row`, `token_audit_row`).
-- Standard library only on the Python side; plain HTML, CSS and JavaScript in `static/`, with no build
-  step, no CDN, no font or image file. `tests/architecture/check_wheel.py` allows exactly
-  `obs/viewer/static/*.{html,css,js}` as non-Python files in the wheel.
-- Python computes every number (`views.py`, `diagnostics.py`); the page only draws. Every value from a
-  run, numbers included (nothing checks a row's types), reaches the page as JSON and is inserted through
-  `esc()` or a number formatter; a template that is plain text and not HTML is tagged `txt`. A row may be
-  half-written: read its lists through `arr()`. `tests/unit/obs/viewer/js_templates.py` checks every
-  `${...}` of `app.js` and fails on one it cannot prove safe: fix the template, do not relax the check.
-- The served Content-Security-Policy allows no inline script, so the page uses delegated `data-act`
-  handlers. The offline report runs one inline script, named in its policy by SHA-256 (`export.script_hash`):
-  never add `'unsafe-inline'` to a `script-src`.
-- It binds `127.0.0.1` by default. Keep the `Host` allow-list, the cross-site refusal and the security
-  headers in `server.py`; a wildcard bind, in any spelling, requires `--allow-host`, and an empty `--host`
-  is refused.
+- `RunWriter` (`src/mint_cookbook/obs/run.py`) writes append-only plain-text JSONL artifacts by default,
+  with no binary side files and no in-place edits; downstream dashboards live outside `mint-cookbook` and
+  consume those files read-only.
+- Optional sinks (`src/mint_cookbook/obs/sinks.py`: `ObsSink`, `WandbSink`, `TensorBoardSink`) are
+  strictly opt-in: default runs never emit remote traffic. Third-party SDKs (`wandb`, `torch`,
+  `tensorboardX`) are imported lazily inside functions.
+- Everything passes through `scrub`, `redact_text`, and flag-aware `redact_argv` before disk or sink
+  dispatch. Each sink is fault-isolated: errors print one redacted stderr warning and never break training.
 
 ## The `mind-recursive` SDK
 

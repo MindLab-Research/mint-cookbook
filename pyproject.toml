@@ -26,13 +26,8 @@ dev = [
     "ruff>=0.8",
 ]
 
-# The one command: the local read-only viewer of run directories (standard library only).
-[project.scripts]
-mint-obs = "mint_cookbook.obs.viewer.cli:main"
-
 # The wheel ships `src/mint_cookbook/` and nothing else. Sub-packages are
-# discovered from the directory: never list them by hand. The viewer's front end
-# (`obs/viewer/static/*.{html,css,js}`) ships with it, as every file under the package does.
+# discovered from the directory: never list them by hand.
 [tool.hatch.build.targets.wheel]
 packages = ["src/mint_cookbook"]
 
