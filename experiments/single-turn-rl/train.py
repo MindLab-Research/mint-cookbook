@@ -570,7 +570,6 @@ async def train(args: argparse.Namespace, *, service_client=None, renderer=None)
             async def deploy_resume():
                 return await create_sampler(
                     service_client, base_model=args.model, model_path=args.resume_sampler,
-                    training_model_id=trainer.model_id,
                 )
 
             sampler = await retry_deploy(
@@ -693,10 +692,9 @@ async def train(args: argparse.Namespace, *, service_client=None, renderer=None)
                             user_client=user_client,
                         )
                         if last_sampler_path:
-                            async def deploy_last_sampler(path=last_sampler_path, current=trainer):
+                            async def deploy_last_sampler(path=last_sampler_path):
                                 return await create_sampler(
                                     service_client, base_model=args.model, model_path=path,
-                                    training_model_id=current.model_id,
                                 )
 
                             sampler = await retry_deploy(

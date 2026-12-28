@@ -394,13 +394,12 @@ async def test_resume_and_saved_weight_sampling_need_the_base_model_and_a_real_p
         await service.create_lora_trainer_from_state_async(state, base_model="")
     with pytest.raises(FakeRequestFailedError, match="not a saved training state"):
         await service.create_lora_trainer_from_state_async(weights, base_model=MODEL)  # weights are not a state
-    with pytest.raises(FakeBadRequestError, match="requires base_model"):
-        await service.create_sampler_async(weights)
+    assert isinstance(await service.create_sampler_async(weights), FakeSampler)
     with pytest.raises(FakeRequestFailedError, match="not a saved weights path"):
         await service.create_sampler_async("mint://fake/x/adapters/none", base_model=MODEL)
     with pytest.raises(ValueError, match="base_model or model_path"):
         await service.create_sampler_async()
-    assert isinstance(await service.create_sampler_async(weights, deploy_base_model=MODEL), FakeSampler)
+    assert isinstance(await service.create_sampler_async(weights, base_model=MODEL), FakeSampler)
 
 
 async def test_what_a_sampler_on_saved_weights_draws_does_not_depend_on_the_name_of_the_save():
@@ -487,9 +486,9 @@ async def test_unified_model_catalog_accepts_suffixed_names_on_both_planes():
     await fb(trainer, [datum()])
     await trainer.optim_step_async(mr.AdamParams(learning_rate=1e-4))
     weights = await trainer.save_weights_only_async("w")
-    # Base sampler, saved-weights sampler, deploy_base_model, and save_weights_and_get_sampler all accept :512K.
+    # Base sampler, saved-weights sampler (with or without base_model), and save_weights_and_get_sampler accept :512K.
     for request in ({"base_model": "org/Model:512K"}, {"model_path": weights, "base_model": "org/Model:512K"},
-                    {"model_path": weights, "deploy_base_model": "org/Model:512K"}):
+                    {"model_path": weights}):
         sampler = await service.create_sampler_async(**request)
         assert isinstance(sampler, FakeSampler) and sampler.fleet_model_id
     published = await trainer.save_weights_and_get_sampler_async()

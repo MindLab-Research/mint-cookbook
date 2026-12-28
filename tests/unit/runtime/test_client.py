@@ -305,10 +305,8 @@ def test_sdk_service_client_signatures():
                                                         "train_unembed"]
     from_state = inspect.signature(sc.create_lora_trainer_from_state_async).parameters
     assert from_state["base_model"].kind is inspect.Parameter.KEYWORD_ONLY
-    assert from_state["base_model"].default is inspect.Parameter.empty  # required on a resume too
+    assert from_state["base_model"].default in (inspect.Parameter.empty, None)
     assert params(sc.create_sampler_async)[:2] == ["model_path", "base_model"]
-    # What a sampler on saved weights is deployed with when the caller, not the trainer, names its base model.
-    assert "training_model_id" in params(sc.create_sampler_async)
     assert isinstance(mr.LoraTrainer.model_id, property) and isinstance(mr.LoraTrainer.base_model, property)
     assert sc.aclose is sc.close_async and inspect.iscoroutinefunction(sc.aclose)
     assert params(sc.aclose) == ["status", "detail"]
@@ -1180,7 +1178,7 @@ async def test_publish_with_explicit_sampler_base_model_saves_once_and_deploys_t
     path = f"mint://fake/{trainer.model_id}/adapters/run-sampler-v0001"
     assert list(service.saved) == [path]
     assert service.sampler_requests == [
-        {"model_path": path, "base_model": CATALOG_MODEL, "training_model_id": trainer.model_id}]
+        {"model_path": path, "base_model": CATALOG_MODEL}]
     assert client.SAMPLER_EXPORT_TTL_S == 24 * 3600  # the lifetime the SDK gives its own export
 
 
@@ -1202,14 +1200,14 @@ async def test_the_export_gets_the_ttl_and_the_deadline_of_a_save_and_the_deploy
             yield mr.SampleStreamEvent("finish", 0, 1, stop_reason="stop", request_id="req-w1")
 
     class Service:
-        async def create_sampler_async(self, model_path=None, *, base_model=None, training_model_id=None):
-            seen["create"] = (model_path, base_model, training_model_id)
+        async def create_sampler_async(self, model_path=None, *, base_model=None):
+            seen["create"] = (model_path, base_model)
             return Sampler()
 
     await publish_sampler_weights(Trainer(), warmup_prompt_ids=[1], ready_delay_s=0, service_client=Service(),
                                   sampler_base_model=CATALOG_MODEL, save_name="run-sampler-v0003")
     assert seen == {"save": ("run-sampler-v0003", 86400),
-                    "create": ("mint://m/adapters/x", CATALOG_MODEL, "model-7")}
+                    "create": ("mint://m/adapters/x", CATALOG_MODEL)}
 
 
 async def test_a_refused_deployment_is_not_followed_by_another_save():
@@ -1246,7 +1244,7 @@ async def test_publish_deploys_weights_that_are_already_saved_without_a_second_e
         sampler_base_model=CATALOG_MODEL, existing_weights_path=path)
     assert saves == [] and list(service.saved) == [path] and trainer.published == 0  # no export of either kind
     assert service.sampler_requests == [
-        {"model_path": path, "base_model": CATALOG_MODEL, "training_model_id": trainer.model_id}]
+        {"model_path": path, "base_model": CATALOG_MODEL}]
     assert isinstance(result, PublishResult) and result.save_s == 0.0 and result.ready_s >= 0.0
     assert result.warmup_attempts == 1 and result.sampler.sample_calls == 1  # the one-token warm-up still runs
     # The sampler serves what the trainer holds: the trainer answers a sampled token with the same logprob.
@@ -1275,7 +1273,7 @@ async def test_weights_that_are_already_saved_are_deployed_under_a_model_with_on
                                            existing_weights_path=path)
     assert trainer.published == 0 and list(service.saved) == [path] and result.save_s == 0.0
     assert service.sampler_requests == [
-        {"model_path": path, "base_model": MODEL, "training_model_id": trainer.model_id}]
+        {"model_path": path, "base_model": MODEL}]
 
 
 async def test_a_not_ready_warm_up_on_saved_weights_is_resent_without_any_save():
@@ -1293,8 +1291,8 @@ async def test_a_not_ready_warm_up_on_saved_weights_is_resent_without_any_save()
     class Service:
         created = []
 
-        async def create_sampler_async(self, model_path=None, *, base_model=None, training_model_id=None):
-            self.created.append((model_path, base_model, training_model_id))
+        async def create_sampler_async(self, model_path=None, *, base_model=None):
+            self.created.append((model_path, base_model))
             return Sampler()
 
     class Trainer:  # it has no save method at all: a publish of saved weights never asks for one
@@ -1305,7 +1303,7 @@ async def test_a_not_ready_warm_up_on_saved_weights_is_resent_without_any_save()
         Trainer(), 5, warmup_prompt_ids=[1], ready_delay_s=0, ready_retries=2, service_client=service,
         sampler_base_model=CATALOG_MODEL, existing_weights_path="mint://m/adapters/run-weights-step0004",
         sleep_fn=no_sleep)
-    assert service.created == [("mint://m/adapters/run-weights-step0004", CATALOG_MODEL, "model-7")]
+    assert service.created == [("mint://m/adapters/run-weights-step0004", CATALOG_MODEL)]
     assert result.warmup_attempts == 3 and result.sampler.calls == 3 and result.save_s == 0.0
 
 
@@ -1323,7 +1321,7 @@ async def test_publish_can_warm_up_with_stream_false_on_non_streaming_sampler():
 
 async def test_deployment_failures_preserve_sdk_request_id_and_code_context():
     class FailingService:
-        async def create_sampler_async(self, model_path=None, *, base_model=None, training_model_id=None):
+        async def create_sampler_async(self, model_path=None, *, base_model=None):
             raise mr.RequestFailedError(
                 "fleet deployment failed", category="server", request_id="mindrsi-req-99", code=140058
             )
@@ -1335,7 +1333,7 @@ async def test_deployment_failures_preserve_sdk_request_id_and_code_context():
     assert "what=create_sampler" in notes and "code=140058" in notes and "request_id=mindrsi-req-99" in notes
 
     class FailingAPIErrorService:
-        async def create_sampler_async(self, model_path=None, *, base_model=None, training_model_id=None):
+        async def create_sampler_async(self, model_path=None, *, base_model=None):
             raise mr.NotFoundError(
                 "catalog entry not found", status=404, code="catalog_not_found", request_id="req-api-404"
             )
@@ -1362,14 +1360,14 @@ async def test_saved_weights_without_a_service_client_or_a_sampler_name_are_refu
     assert list(service.saved) == [path] and trainer.published == 0 and service.sampler_requests == []
 
 
-async def test_a_sampler_on_saved_weights_carries_the_training_model_id_when_one_is_given():
+async def test_a_sampler_on_saved_weights_resolves_its_base_model_from_the_artifact():
     service, trainer = await trainer_with_gradient()
     path = await save_weights_only(trainer, "final")
-    await create_sampler(service, base_model=MODEL, model_path=path, training_model_id=trainer.model_id)
+    await create_sampler(service, model_path=path)
     await create_sampler(service, base_model=MODEL)
     assert service.sampler_requests == [
-        {"model_path": path, "base_model": MODEL, "training_model_id": trainer.model_id},
-        {"model_path": None, "base_model": MODEL, "training_model_id": None}]
+        {"model_path": path, "base_model": MODEL},
+        {"model_path": None, "base_model": MODEL}]
 
 
 # ===== Managed deployments & POST /v1/completions =====

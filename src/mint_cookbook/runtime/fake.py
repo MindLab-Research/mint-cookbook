@@ -778,16 +778,22 @@ class FakeServiceClient:
             raise NotImplementedError("the fake backend serves snapshot samplers only")
         if not base_model and not model_path:
             raise ValueError("pass base_model or model_path")
-        self.sampler_requests.append({"model_path": model_path, "base_model": base_model or deploy_base_model,
-                                      "training_model_id": training_model_id})
-        if base_model or deploy_base_model:
-            self._check_catalog(str(base_model or deploy_base_model))
+        resolved_base = base_model or deploy_base_model
         if model_path is None:
+            self.sampler_requests.append({"model_path": None, "base_model": resolved_base})
+            if resolved_base:
+                self._check_catalog(str(resolved_base))
             return FakeSampler(self, _Policy(self.vocab_size, self.seed, self._bias), "base")  # no trained delta
-        if not (base_model or deploy_base_model):  # deploying trained weights needs the base they came from
-            raise FakeBadRequestError("400: sampling a model_path requires base_model")
         if model_path not in self.saved:
+            self.sampler_requests.append({"model_path": model_path, "base_model": resolved_base})
+            if resolved_base:
+                self._check_catalog(str(resolved_base))
             raise FakeRequestFailedError(f"{model_path!r} is not a saved weights path", category="user")
+        if not resolved_base:
+            resolved_base = next((a.base_model for a in self.artifacts if a.uri == model_path), None)
+        self.sampler_requests.append({"model_path": model_path, "base_model": resolved_base})
+        if resolved_base:
+            self._check_catalog(str(resolved_base))
         # The label seeds what the sampler draws. It is the save's place among the session's saves and not
         # its path: what a run calls its saves (a name with the time in it) must not change what it samples.
         return FakeSampler(self, self.saved[model_path].snapshot(), f"saved-{list(self.saved).index(model_path)}")

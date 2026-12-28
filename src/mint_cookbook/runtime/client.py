@@ -801,19 +801,17 @@ def sampler_model_name(base_model: str) -> str:
     return name
 
 
-async def create_sampler(service_client: Any, *, base_model: str, model_path: str | None = None,
-                         training_model_id: str | None = None,
+async def create_sampler(service_client: Any, *, base_model: str | None = None, model_path: str | None = None,
                          timeout_s: float = DEFAULT_WARMUP_TIMEOUT_S) -> Any:
     """A snapshot ``Sampler``: on ``base_model`` itself, or on the saved weights at ``model_path``
-    (a ``save_weights_only`` path), which the platform deploys on top of ``base_model`` first.
+    (a ``save_weights_only`` path), whose base model and temporary deployment lifecycle are resolved
+    by the platform when ``base_model`` is omitted.
 
-    ``base_model`` is the canonical Model Catalog name (including any ``:512K`` suffix; the server
-    resolves it to the sampling plane's ``fleet_model``). ``training_model_id`` (a trainer's
-    ``model_id``) goes with a ``model_path`` that trainer saved: each new sampler on it releases the
-    temporary deployment of the previous one.
+    When given, ``base_model`` is the canonical Model Catalog name (including any ``:512K`` suffix;
+    the server resolves it to the sampling plane's ``fleet_model``).
     """
     return await call_async(
-        service_client.create_sampler_async(model_path, base_model=base_model, training_model_id=training_model_id),
+        service_client.create_sampler_async(model_path, base_model=base_model),
         timeout_s=timeout_s, what="create_sampler")
 
 
@@ -878,9 +876,9 @@ async def publish_sampler_weights(
        ``sampler_base_model`` with the run's ``service_client`` and a ``save_name`` that is new for this
        trainer. The export is then two requests, each sent once: ``save_weights_only`` under
        ``save_name`` (24 h TTL, like the SDK's own export), then ``create_sampler`` on that path with
-       ``sampler_base_model`` and the trainer's ``model_id``, so the platform releases the deployment of
-       the previous publish as it does for the one call. ``create_sampler`` waits for the deployment
-       (``warmup_timeout_s``).
+       ``sampler_base_model``; the platform derives the producer training model from ``model_path`` and
+       releases the deployment of the previous publish as it does for the one call. ``create_sampler``
+       waits for the deployment (``warmup_timeout_s``).
 
        ``existing_weights_path`` skips the export: pass the path ``save_weights_only`` just returned for
        this trainer, with no ``optim_step`` since, and that save is deployed as it is (``create_sampler``
@@ -928,7 +926,7 @@ async def publish_sampler_weights(
                                            timeout_s=save_timeout_s)
             saved = time.monotonic()
         sampler = await create_sampler(service_client, base_model=sampler_base_model, model_path=path,
-                                       training_model_id=trainer.model_id, timeout_s=warmup_timeout_s)
+                                       timeout_s=warmup_timeout_s)
     if ready_delay_s > 0:
         await sleep_fn(ready_delay_s)
     for attempt in range(ready_retries + 1):
