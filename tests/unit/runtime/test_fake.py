@@ -335,8 +335,27 @@ async def test_optim_step_takes_the_six_adam_fields_and_nothing_else():
     with pytest.raises(ValueError, match="not both"):
         await trainer.optim_step_async(mr.AdamParams(), adam_params=mr.AdamParams())
     assert trainer.optim_steps == 0
-    await trainer.optim_step_async(mr.AdamParams(learning_rate=1e-4, beta2=0.95))
+    res = await trainer.optim_step_async(mr.AdamParams(learning_rate=1e-4, beta2=0.95))
     assert trainer.optim_steps == 1 and set(trainer.optim_params[0]) == fake.ADAM_FIELDS
+    assert res["metrics"]["step"] == 1.0 and res["metrics"]["grad_norm"] > 0.0 and res["grad_peak"] > 0.0
+
+
+async def test_optim_step_reports_pre_clip_l2_grad_norm_and_clips_gradients():
+    trainer = await new_trainer()
+    # Set deterministic gradient vector (3.0, 4.0) -> pre-clip L2 norm = 5.0, pre-clip peak = 4.0
+    trainer._grad = {(1,): {2: 3.0, 3: -4.0}}
+    res_clipped = await trainer.optim_step_async(mr.AdamParams(learning_rate=1e-4, grad_clip_norm=1.0))
+    expected_scale = 1.0 / (5.0 + 1e-6)
+    assert res_clipped["metrics"]["grad_norm"] == pytest.approx(5.0)
+    assert res_clipped["metrics"]["step"] == 1.0
+    assert res_clipped["grad_peak"] == pytest.approx(4.0 * expected_scale)
+
+    # Without clipping (grad_clip_norm=0.0), peak is unscaled and pre-clip L2 norm is still reported:
+    trainer._grad = {(1,): {2: 3.0, 3: -4.0}}
+    res_unclipped = await trainer.optim_step_async(mr.AdamParams(learning_rate=1e-4, grad_clip_norm=0.0))
+    assert res_unclipped["metrics"]["grad_norm"] == pytest.approx(5.0)
+    assert res_unclipped["metrics"]["step"] == 2.0
+    assert res_unclipped["grad_peak"] == pytest.approx(4.0)
 
 
 async def test_a_step_moves_the_policy_towards_positive_advantage_and_zero_learning_rate_does_not():
@@ -537,6 +556,10 @@ def test_fake_artifacts_and_deployments_match_sdk_signatures():
             assert set(fake_params) <= set(sdk_params), (fake_cls.__name__, name, set(fake_params) - set(sdk_params))
             for param_name, param in fake_params.items():
                 assert param.kind == sdk_params[param_name].kind, (fake_cls.__name__, name, param_name)
+    stop_sdk = inspect.signature(mr_platform.Deployments.stop).parameters
+    stop_fake = inspect.signature(FakeDeploymentsAPI.stop).parameters
+    assert set(stop_fake) == set(stop_sdk)
+    assert stop_fake["expected_run"].kind == inspect.Parameter.KEYWORD_ONLY
 
 
 async def test_fake_deployments_enforce_two_stage_delete_and_sampler_constraints():
@@ -595,9 +618,22 @@ async def test_fake_deployments_enforce_two_stage_delete_and_sampler_constraints
     await sampler.aclose()
     assert sampler.closed and sampler.close_calls == 1
 
-    # failed / unknown states can be deleted directly without calling stop (P1-2):
+    # failed / unknown states can be deleted directly without calling stop (P1-2);
+    # failed / stopped deployments can also be restarted in-place via start() under the same id:
     weights2 = await trainer.save_weights_only_async("v1")
     art2 = next(a for a in uc.artifacts.list(kind="sampler") if a.uri == weights2)
+    uc.wait_ready_faults.append("failed")
+    d_restart = uc.deployments.create(artifact_id=art2.artifact_id, display_name="restart-failed")
+    assert uc.deployments.get(d_restart.deployment_id).state == "failed"
+    restarted = uc.deployments.start(d_restart.deployment_id)
+    assert restarted.deployment_id == d_restart.deployment_id and restarted.state == "pending"
+    assert uc.deployments.get(d_restart.deployment_id).state == "ready"
+    assert uc.deployments.stop(d_restart.deployment_id).state == "stopped"
+    assert uc.deployments.start(d_restart.deployment_id).state == "pending"
+    assert uc.deployments.get(d_restart.deployment_id).state == "ready"
+    assert uc.deployments.stop(d_restart.deployment_id).state == "stopped"
+    assert uc.deployments.delete(d_restart.deployment_id).state == "deleting"
+
     for bad_state in ("failed", "unknown"):
         uc.wait_ready_faults.append(bad_state)
         d = uc.deployments.create(artifact_id=art2.artifact_id, display_name=bad_state)
@@ -614,6 +650,70 @@ async def test_fake_deployments_enforce_two_stage_delete_and_sampler_constraints
         lambda: uc.artifacts.delete(art2.artifact_id),
         lambda: uc.deployments.list(),
         lambda: uc.deployments.create(artifact_id=art2.artifact_id),
+        lambda: uc.deployments.start("fake-dep-0001"),
     ):
         with pytest.raises(FakeConfigurationError, match="closed"):
             call()
+
+
+async def test_fake_deployments_stop_does_not_advance_pending_on_auto_ready():
+    from mint_cookbook.runtime.fake import FakeUserClient
+
+    service = FakeServiceClient(seed=6)
+    uc = FakeUserClient(service, auto_ready_on_get=True)
+    trainer = await service.create_lora_trainer_async(MODEL, rank=8)
+    weights_path = await trainer.save_weights_only_async("v-pending")
+    art = next(a for a in uc.artifacts.list(kind="sampler") if a.uri == weights_path)
+
+    dep = uc.deployments.create(artifact_id=art.artifact_id, display_name="v-pending")
+    assert dep.state == "pending" and dep.public_model_id is None
+    uc.wait_ready_faults.append("failed")
+
+    stopped = uc.deployments.stop(dep.deployment_id)
+    assert stopped.state == "stopped"
+    assert stopped.public_model_id is None
+    assert uc.wait_ready_faults == ["failed"]
+
+
+async def test_fake_deployments_run_counter_initializes_and_increments_on_start():
+    from mint_cookbook.runtime.fake import FakeUserClient
+
+    service = FakeServiceClient(seed=7)
+    uc = FakeUserClient(service)
+    trainer = await service.create_lora_trainer_async(MODEL, rank=8)
+    weights_path = await trainer.save_weights_only_async("v-run")
+    art = next(a for a in uc.artifacts.list(kind="sampler") if a.uri == weights_path)
+
+    dep = uc.deployments.create(artifact_id=art.artifact_id, display_name="v-run")
+    assert dep.raw["run"] == 1
+    uc.deployments.stop(dep.deployment_id)
+    restarted = uc.deployments.start(dep.deployment_id)
+    assert restarted.raw["run"] == 2
+    assert dep.raw["run"] == 1
+    assert uc.deployments.get(dep.deployment_id).raw["run"] == 2
+
+
+async def test_fake_deployments_stop_expected_run_conflict_and_match():
+    from mint_cookbook.runtime.fake import FakeUserClient
+
+    service = FakeServiceClient(seed=8)
+    uc = FakeUserClient(service)
+    trainer = await service.create_lora_trainer_async(MODEL, rank=8)
+    weights_path = await trainer.save_weights_only_async("v-exp-run")
+    art = next(a for a in uc.artifacts.list(kind="sampler") if a.uri == weights_path)
+
+    dep = uc.deployments.create(artifact_id=art.artifact_id, display_name="v-exp-run")
+    # expected_run=0 preserves legacy stop behavior without conflict.
+    assert uc.deployments.stop(dep.deployment_id, expected_run=0).state == "stopped"
+    restarted = uc.deployments.start(dep.deployment_id)
+    assert restarted.raw["run"] == 2
+    ready = uc.deployments.wait(dep.deployment_id, until="ready")
+    assert ready.state == "ready"
+
+    with pytest.raises(FakeBadRequestError, match="409") as conflict:
+        uc.deployments.stop(dep.deployment_id, expected_run=1)
+    assert conflict.value.status == 409
+    assert uc.deployments.get(dep.deployment_id).state == "ready"
+
+    stopped = uc.deployments.stop(dep.deployment_id, expected_run=2)
+    assert stopped.state == "stopped"

@@ -599,7 +599,7 @@ class FakeLoraTrainer:
                             loss_fn_config: Mapping[str, float | str] | None = None) -> FakeForwardBackwardOutput:
         return await self.forward_backward_async(data, loss_fn, loss_fn_config, forward_only=True)
 
-    async def optim_step_async(self, optim_params: Any = None, *, adam_params: Any = None) -> dict[str, float]:
+    async def optim_step_async(self, optim_params: Any = None, *, adam_params: Any = None) -> dict[str, Any]:
         """Normalised gradient step. The learning-rate *magnitude* is ignored (a real LR would not move a
         tabular toy visibly); only ``learning_rate == 0`` disables the update."""
         if optim_params is not None and adam_params is not None:
@@ -612,6 +612,11 @@ class FakeLoraTrainer:
         _require_finite("optim_params", list(sent.values()))
         self.optim_params.append(sent)
         grad, self._grad = self._grad, {}
+        pre_clip_norm = math.sqrt(sum(v * v for row in grad.values() for v in row.values()))
+        grad_clip_norm = sent.get("grad_clip_norm", 0.0)
+        if grad_clip_norm > 0.0 and pre_clip_norm > grad_clip_norm:
+            scale = grad_clip_norm / (pre_clip_norm + 1e-6)
+            grad = {key: {tok: val * scale for tok, val in row.items()} for key, row in grad.items()}
         peak = max((abs(v) for row in grad.values() for v in row.values()), default=0.0)
         if peak > 0.0 and sent.get("learning_rate", 1.0) != 0.0:
             for key, row in grad.items():
@@ -619,7 +624,11 @@ class FakeLoraTrainer:
                 for tok, value in row.items():
                     theta[tok] = theta.get(tok, 0.0) - self._service.step_size * value / peak
         self.optim_steps += 1
-        return {"grad_peak": peak, "grad_norm": peak}
+        return {
+            "metrics": {"grad_norm": float(pre_clip_norm), "step": float(self.optim_steps)},
+            "grad_peak": float(peak),
+            "grad_norm": float(pre_clip_norm),
+        }
 
     def _refuse_all_zero_adapter(self) -> None:
         if self.optim_steps and not any(value for row in self._policy.theta.values() for value in row.values()):
@@ -1007,8 +1016,9 @@ class FakeDeploymentsAPI:
             desired_state="active",
             state="pending",
         )
+        dep.raw.setdefault("run", 1)
         self._user._deployments[dep.deployment_id] = dep
-        return replace(dep)
+        return replace(dep, raw=dict(dep.raw))
 
     def list(
         self, *, state: str | None = None, page: int | None = None, page_size: int | None = None,
@@ -1056,13 +1066,22 @@ class FakeDeploymentsAPI:
             raise FakeNotFoundError(f"404: deployment {deployment_id!r} not found (code=170001)")
         if self._user.auto_ready_on_get:
             self._advance_pending(dep)
-        return replace(dep)
+        return replace(dep, raw=dict(dep.raw))
 
-    def stop(self, deployment_id: str) -> FakeDeployment:
+    def stop(self, deployment_id: str, *, expected_run: int | None = None) -> FakeDeployment:
         self._user._check_open()
         dep = self._user._deployments.get(deployment_id)
         if dep is None:
             raise FakeNotFoundError(f"404: deployment {deployment_id!r} not found (code=170001)")
+        if expected_run is not None and expected_run != 0:
+            current_run = int(dep.raw.get("run", 1))
+            if int(expected_run) != current_run:
+                err = FakeBadRequestError(
+                    f"409: deployment {deployment_id!r} run mismatch "
+                    f"(expected_run={expected_run}, current={current_run})"
+                )
+                err.status = 409
+                raise err
         dep.desired_state = "stopped"
         if dep.state != "failed":
             dep.state = "stopped"
@@ -1071,18 +1090,26 @@ class FakeDeploymentsAPI:
         dep.route_ready = False
         dep.resources_released = True
         dep.route_removed = True
-        return replace(dep)
+        return replace(dep, raw=dict(dep.raw))
 
     def start(self, deployment_id: str) -> FakeDeployment:
         self._user._check_open()
         dep = self._user._deployments.get(deployment_id)
         if dep is None:
             raise FakeNotFoundError(f"404: deployment {deployment_id!r} not found (code=170001)")
-        dep.desired_state = "active"
-        dep.state = "pending"
-        dep.resources_released = False
-        dep.route_removed = False
-        return replace(dep)
+        if dep.state in ("stopped", "failed"):
+            dep.raw["run"] = int(dep.raw.get("run", 1)) + 1
+            dep.desired_state = "active"
+            dep.state = "pending"
+            dep.loaded = False
+            dep.healthy = False
+            dep.route_ready = False
+            dep.resources_released = False
+            dep.route_removed = False
+            if isinstance(dep.raw, dict):
+                dep.raw.pop("fleet_state", None)
+                dep.raw.pop("last_error", None)
+        return replace(dep, raw=dict(dep.raw))
 
     def delete(self, deployment_id: str) -> FakeDeployment:
         self._user._check_open()

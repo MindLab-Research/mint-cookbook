@@ -28,6 +28,7 @@ import asyncio
 import contextlib
 import json
 import math
+import numbers
 import os
 import sys
 import time
@@ -71,13 +72,18 @@ SDK_PAD_ID, SDK_PAD_LOGPROB = 0, -99999.0  # an empty cell of ``mind_recursive.T
 RETRYABLE_HTTP_STATUS = (408, 429)  # request timeout, rate limit
 COMPLETIONS_ALLOWED_PARAMS = frozenset({"max_tokens", "temperature", "top_p", "top_k", "seed", "stop", "stop_tokens"})
 DEFAULT_DEPLOY_POLL_INTERVAL_S = 5.0
+DEFAULT_DEPLOY_CREATE_RETRIES = 2
+DEFAULT_DEPLOY_CREATE_RETRY_DELAY_S = 10.0
+DEFAULT_CLEANUP_PENDING_RETRIES = 6
+DEFAULT_CLEANUP_PENDING_DELAY_S = 15.0
 DEFAULT_STOP_TIMEOUT_S = 300.0
 DEFAULT_STOP_POLL_INTERVAL_S = 3.0
 DEFAULT_ARTIFACT_LOOKUP_TIMEOUT_S = 60.0
 DEFAULT_COMPLETIONS_MAX_CONNECTIONS = 128
 DEFAULT_STREAM_IDLE_TIMEOUT_S = 300.0
-# Server code returned by GET /deployments/{id} after deletion.
+# Server codes returned by managed deployment endpoints.
 DEPLOYMENT_NOT_FOUND_CODE = 170001
+DEPLOYMENT_CLEANUP_PENDING_CODE = 170063
 DEPLOYMENT_TERMINAL_FAILURE_STATES = frozenset({"failed", "stopped", "deleting", "unknown"})
 DEPLOYMENT_DELETE_DIRECT_STATES = frozenset({"stopped", "failed", "unknown"})
 # Credentials of a direct MinT endpoint. Never read as credentials here; named only to say so in an error.
@@ -130,6 +136,23 @@ class DeploymentCleanupError(RuntimeError):
         details = "; ".join(f"{dep_id}: {err}" for dep_id, err in self.failed.items())
         ledger_note = f" (ledger retained at {state_file})" if state_file is not None else ""
         super().__init__(f"failed to clean up {len(self.failed)} managed deployment(s){ledger_note}: {details}")
+
+
+class _DeploymentStartupFailedError(RuntimeError):
+    """A managed deployment entered ``state='failed'`` while waiting to reach ``ready``."""
+
+    def __init__(
+        self,
+        message: str,
+        *,
+        deployment_id: str,
+        fleet_state: str | None = None,
+        last_error: str | None = None,
+    ):
+        super().__init__(message)
+        self.deployment_id = deployment_id
+        self.fleet_state = fleet_state
+        self.last_error = last_error
 
 
 async def _await_uninterruptible(awaitable: Awaitable[T]) -> T:
@@ -747,6 +770,24 @@ async def optim_step_async(trainer: Any, learning_rate: float, *, beta1: float =
                                eps=float(eps), weight_decay=float(weight_decay),
                                grad_clip_norm=float(grad_clip_norm))
     return await call_async(trainer.optim_step_async(params), timeout_s=timeout_s, what="optim_step")
+
+
+def extract_optim_grad_norm(result: Any) -> float | None:
+    """Extract the pre-clip gradient norm from an ``optim_step`` response.
+
+    Prefers ``result["metrics"]["grad_norm"]`` (the native MinT wire shape) and falls back to a
+    top-level ``result["grad_norm"]``. Preserves non-finite floats (``NaN`` / ``Inf``) for downstream
+    numerical diagnostics, while ignoring booleans and non-numeric values.
+    """
+    if not isinstance(result, Mapping):
+        return None
+    metrics = result.get("metrics")
+    raw = metrics.get("grad_norm") if isinstance(metrics, Mapping) else None
+    if raw is None:
+        raw = result.get("grad_norm")
+    if isinstance(raw, bool) or not isinstance(raw, numbers.Real):
+        return None
+    return float(raw)
 
 
 # ===== Trainers, samplers, saves =====
@@ -1413,6 +1454,29 @@ def _is_deployment_missing_error(exc: BaseException) -> bool:
     return f"code={DEPLOYMENT_NOT_FOUND_CODE}" in str(exc) or f" {DEPLOYMENT_NOT_FOUND_CODE} " in str(exc)
 
 
+def _is_cleanup_pending_error(exc: BaseException) -> bool:
+    code = getattr(exc, "code", None)
+    if code == DEPLOYMENT_CLEANUP_PENDING_CODE or str(code) == str(DEPLOYMENT_CLEANUP_PENDING_CODE):
+        return True
+    return f"code={DEPLOYMENT_CLEANUP_PENDING_CODE}" in str(exc)
+
+
+def _retry_save_name(*, save_name: str | None, existing_weights_path: str | None,
+                     display_name: str | None, policy_version: int | None) -> str:
+    base = (save_name or "").strip()
+    if not base and existing_weights_path:
+        tail = existing_weights_path.rstrip("/").rsplit("/", 1)[-1].strip()
+        if tail and not tail.startswith("ephemeral"):
+            base = tail
+    if not base and display_name:
+        base = display_name.strip()
+    if not base:
+        base = f"policy-v{policy_version}" if policy_version is not None else "sampler"
+    if base.startswith("ephemeral"):
+        base = f"reexport-{base}"
+    return f"{base}-retry1"
+
+
 async def find_sampler_artifact_async(
     user_client: Any, *, uri: str, name: str | None = None,
     timeout_s: float = DEFAULT_ARTIFACT_LOOKUP_TIMEOUT_S, poll_interval_s: float = 1.0,
@@ -1492,18 +1556,25 @@ async def _wait_deployment_ready_async(
         state = getattr(dep, "state", None)
         if state in DEPLOYMENT_TERMINAL_FAILURE_STATES:
             raw = getattr(dep, "raw", None)
+            fleet_state: str | None = None
+            last_error: str | None = None
             details: list[str] = []
             if isinstance(raw, Mapping):
-                fleet_state = raw.get("fleet_state")
-                if isinstance(fleet_state, str) and fleet_state.strip():
-                    details.append(f"fleet_state={fleet_state.strip()!r}")
-                last_error = raw.get("last_error")
-                if isinstance(last_error, str) and last_error.strip():
-                    details.append(f"last_error={last_error.strip()!r}")
+                raw_fleet_state = raw.get("fleet_state")
+                if isinstance(raw_fleet_state, str) and raw_fleet_state.strip():
+                    fleet_state = raw_fleet_state.strip()
+                    details.append(f"fleet_state={fleet_state!r}")
+                raw_last_error = raw.get("last_error")
+                if isinstance(raw_last_error, str) and raw_last_error.strip():
+                    last_error = raw_last_error.strip()
+                    details.append(f"last_error={last_error!r}")
             suffix = f" ({', '.join(details)})" if details else ""
-            raise RuntimeError(
-                f"deployment {deployment_id} entered terminal state {state!r} while waiting for ready{suffix}"
-            )
+            msg = f"deployment {deployment_id} entered terminal state {state!r} while waiting for ready{suffix}"
+            if state == "failed":
+                raise _DeploymentStartupFailedError(
+                    msg, deployment_id=deployment_id, fleet_state=fleet_state, last_error=last_error,
+                )
+            raise RuntimeError(msg)
         if state == "ready":
             pub = getattr(dep, "public_model_id", None)
             route_ready = getattr(dep, "route_ready", True)
@@ -1634,9 +1705,39 @@ class DeploymentLifecycleManager:
         poll_interval_s: float = DEFAULT_DEPLOY_POLL_INTERVAL_S,
         stop_timeout_s: float = DEFAULT_STOP_TIMEOUT_S,
         stop_poll_interval_s: float = DEFAULT_STOP_POLL_INTERVAL_S,
+        create_retries: int = DEFAULT_DEPLOY_CREATE_RETRIES,
+        create_retry_delay_s: float = DEFAULT_DEPLOY_CREATE_RETRY_DELAY_S,
+        cleanup_pending_retries: int = DEFAULT_CLEANUP_PENDING_RETRIES,
+        cleanup_pending_delay_s: float = DEFAULT_CLEANUP_PENDING_DELAY_S,
         owns_user_client: bool = False,
         sleep_fn: Callable[[float], Awaitable[None]] = asyncio.sleep,
     ):
+        if isinstance(create_retries, bool) or not isinstance(create_retries, int) or create_retries < 0:
+            raise ValueError(f"create_retries must be a non-negative integer, got {create_retries!r}")
+        if (
+            isinstance(create_retry_delay_s, bool)
+            or not isinstance(create_retry_delay_s, int | float)
+            or not math.isfinite(create_retry_delay_s)
+            or create_retry_delay_s < 0
+        ):
+            raise ValueError(f"create_retry_delay_s must be a non-negative finite float, got {create_retry_delay_s!r}")
+        if (
+            isinstance(cleanup_pending_retries, bool)
+            or not isinstance(cleanup_pending_retries, int)
+            or cleanup_pending_retries < 0
+        ):
+            raise ValueError(
+                f"cleanup_pending_retries must be a non-negative integer, got {cleanup_pending_retries!r}"
+            )
+        if (
+            isinstance(cleanup_pending_delay_s, bool)
+            or not isinstance(cleanup_pending_delay_s, int | float)
+            or not math.isfinite(cleanup_pending_delay_s)
+            or cleanup_pending_delay_s < 0
+        ):
+            raise ValueError(
+                f"cleanup_pending_delay_s must be a non-negative finite float, got {cleanup_pending_delay_s!r}"
+            )
         self.user_client = user_client
         self._endpoint = endpoint
         self._origin = origin
@@ -1646,6 +1747,10 @@ class DeploymentLifecycleManager:
         self._poll_interval_s = poll_interval_s
         self._stop_timeout_s = stop_timeout_s
         self._stop_poll_interval_s = stop_poll_interval_s
+        self._create_retries = create_retries
+        self._create_retry_delay_s = float(create_retry_delay_s)
+        self._cleanup_pending_retries = cleanup_pending_retries
+        self._cleanup_pending_delay_s = float(cleanup_pending_delay_s)
         self._owns_user_client = owns_user_client
         self._sleep_fn = sleep_fn
         self._tracked: dict[str, dict[str, Any]] = {}
@@ -1729,15 +1834,51 @@ class DeploymentLifecycleManager:
         ready_timeout_s: float = DEFAULT_WARMUP_TIMEOUT_S, warmup_prompt_ids: Sequence[int] | None = None,
         warmup_timeout_s: float = DEFAULT_WARMUP_TIMEOUT_S, ready_delay_s: float = 0.0,
         ready_retries: int = 4, ready_backoff_s: float = 2.0, stream: bool = True,
+        create_retries: int | None = None, create_retry_delay_s: float | None = None,
     ) -> tuple[DeploymentHandle, float, int]:
         if ready_retries < 0:
             raise ValueError(f"ready_retries must be >= 0, got {ready_retries}")
+        max_create_retries = self._create_retries if create_retries is None else create_retries
+        if isinstance(max_create_retries, bool) or not isinstance(max_create_retries, int) or max_create_retries < 0:
+            raise ValueError(f"create_retries must be a non-negative integer, got {max_create_retries!r}")
+        raw_retry_delay = self._create_retry_delay_s if create_retry_delay_s is None else create_retry_delay_s
+        if (
+            isinstance(raw_retry_delay, bool)
+            or not isinstance(raw_retry_delay, int | float)
+            or not math.isfinite(raw_retry_delay)
+            or raw_retry_delay < 0
+        ):
+            raise ValueError(f"create_retry_delay_s must be a non-negative finite float, got {raw_retry_delay!r}")
+        retry_delay_s = float(raw_retry_delay)
         started = time.monotonic()
+
+        async def _create_and_record() -> str:
+            created = await asyncio.to_thread(
+                self.user_client.deployments.create, artifact_id=artifact_id, display_name=display_name,
+            )
+            created_id = str(created.deployment_id)
+            if not created_id:
+                raise RuntimeError(f"deployments.create({artifact_id!r}) returned no deployment_id")
+            self._pending_artifacts.pop(artifact_id, None)
+            self._tracked[created_id] = {
+                "deployment_id": created_id,
+                "artifact_id": artifact_id,
+                "display_name": display_name,
+                "public_model_id": getattr(created, "public_model_id", None),
+                "weights_path": weights_path,
+                "status": str(getattr(created, "state", None) or "pending"),
+                "owned": True,
+                "created_at": time.time(),
+            }
+            self._flush_ledger()
+            return created_id
 
         # P2-7: check if another run already has a live deployment for this artifact so we never stop/delete it.
         preexisting = await _find_deployment_by_artifact_async(self.user_client, artifact_id, active_only=True)
         dep_id: str | None = None
+        ready_dep: Any = None
         owned = True
+
         if preexisting is not None and str(preexisting.deployment_id) not in self._tracked:
             dep_id = str(preexisting.deployment_id)
             owned = False
@@ -1752,6 +1893,7 @@ class DeploymentLifecycleManager:
                 "created_at": time.time(),
             }
         else:
+            owned = True
             # P0-2: persist create intent BEFORE the POST so mid-create cancel or lost response cannot leak.
             self._pending_artifacts[artifact_id] = {
                 "artifact_id": artifact_id,
@@ -1761,53 +1903,105 @@ class DeploymentLifecycleManager:
             }
             self._flush_ledger()
 
-            async def _create_and_record() -> str:
-                created = await asyncio.to_thread(
-                    self.user_client.deployments.create, artifact_id=artifact_id, display_name=display_name,
-                )
-                created_id = str(created.deployment_id)
-                if not created_id:
-                    raise RuntimeError(f"deployments.create({artifact_id!r}) returned no deployment_id")
-                self._pending_artifacts.pop(artifact_id, None)
-                self._tracked[created_id] = {
-                    "deployment_id": created_id,
-                    "artifact_id": artifact_id,
-                    "display_name": display_name,
-                    "public_model_id": getattr(created, "public_model_id", None),
-                    "weights_path": weights_path,
-                    "status": str(getattr(created, "state", None) or "pending"),
-                    "owned": True,
-                    "created_at": time.time(),
-                }
-                self._flush_ledger()
-                return created_id
-
-            try:
-                dep_id = await _await_uninterruptible(_create_and_record())
-            except asyncio.CancelledError:
-                # _create_and_record already completed and registered the deployment (or failed before registering).
-                matched = [
-                    k for k, v in self._tracked.items()
-                    if v.get("artifact_id") == artifact_id and v.get("owned")
-                ]
-                for mid in matched:
+            for cleanup_attempt in range(self._cleanup_pending_retries + 1):
+                try:
+                    dep_id = await _await_uninterruptible(_create_and_record())
+                    break
+                except asyncio.CancelledError:
+                    # _create_and_record already completed and registered the deployment (or failed before registering).
+                    self._pending_artifacts.pop(artifact_id, None)
+                    self._flush_ledger()
+                    matched = [
+                        k for k, v in self._tracked.items()
+                        if v.get("artifact_id") == artifact_id and v.get("owned")
+                    ]
+                    for mid in matched:
+                        with contextlib.suppress(Exception):
+                            await _await_uninterruptible(self._retire_inner(mid))
+                    raise
+                except Exception as exc:
+                    if _is_cleanup_pending_error(exc):
+                        remaining_s = ready_timeout_s - (time.monotonic() - started)
+                        if cleanup_attempt < self._cleanup_pending_retries and remaining_s > 0:
+                            wait_s = min(self._cleanup_pending_delay_s, remaining_s)
+                            print(
+                                f"[mint-cookbook] WARNING: deployments.create blocked by pending cleanup "
+                                f"(code={DEPLOYMENT_CLEANUP_PENDING_CODE}, "
+                                f"attempt {cleanup_attempt + 1}/{self._cleanup_pending_retries}, "
+                                f"artifact_id={artifact_id}); retrying in {wait_s:g}s",
+                                file=sys.stderr, flush=True,
+                            )
+                            try:
+                                if wait_s > 0:
+                                    await self._sleep_fn(wait_s)
+                            except BaseException:
+                                self._pending_artifacts.pop(artifact_id, None)
+                                self._flush_ledger()
+                                raise
+                            continue
+                        self._pending_artifacts.pop(artifact_id, None)
+                        self._flush_ledger()
+                        raise
+                    # Lost response / timeout: reconcile via deployments.list and retire if server created it.
                     with contextlib.suppress(Exception):
-                        await _await_uninterruptible(self._retire_inner(mid))
-                raise
-            except BaseException:
-                # Lost response / timeout: reconcile via deployments.list and retire if server created it.
-                with contextlib.suppress(Exception):
-                    found_id = await _await_uninterruptible(self._reconcile_pending_artifact(artifact_id))
-                    if found_id is not None:
-                        await _await_uninterruptible(self._retire_inner(found_id))
-                raise
+                        found_id = await _await_uninterruptible(self._reconcile_pending_artifact(artifact_id))
+                        if found_id is not None:
+                            await _await_uninterruptible(self._retire_inner(found_id))
+                    raise
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        found_id = await _await_uninterruptible(self._reconcile_pending_artifact(artifact_id))
+                        if found_id is not None:
+                            await _await_uninterruptible(self._retire_inner(found_id))
+                    raise
 
         assert dep_id is not None
+        for attempt in range(max_create_retries + 1):
+            try:
+                ready_dep = await _wait_deployment_ready_async(
+                    self.user_client, dep_id, timeout_s=ready_timeout_s,
+                    poll_interval_s=self._poll_interval_s, sleep_fn=self._sleep_fn,
+                )
+                break
+            except _DeploymentStartupFailedError as exc:
+                if not owned or attempt >= max_create_retries:
+                    if owned:
+                        await _await_uninterruptible(self.retire(dep_id))
+                    else:
+                        await self._close_unowned(dep_id)
+                    raise
+                delay = retry_delay_s * (attempt + 1)
+                detail_parts = [f"deployment_id={dep_id}"]
+                if exc.fleet_state:
+                    detail_parts.append(f"fleet_state={exc.fleet_state!r}")
+                if exc.last_error:
+                    detail_parts.append(f"last_error={exc.last_error!r}")
+                print(
+                    f"[mint-cookbook] WARNING: deployment startup failed "
+                    f"(attempt {attempt + 1}/{max_create_retries + 1}, {', '.join(detail_parts)}); "
+                    f"restarting in-place via deployments.start in {delay:g}s",
+                    file=sys.stderr, flush=True,
+                )
+                try:
+                    if delay > 0:
+                        await self._sleep_fn(delay)
+                    restarted = await asyncio.to_thread(self.user_client.deployments.start, dep_id)
+                    self._tracked[dep_id]["status"] = str(getattr(restarted, "state", None) or "pending")
+                    self._flush_ledger()
+                except BaseException:
+                    with contextlib.suppress(Exception):
+                        await _await_uninterruptible(self._retire_inner(dep_id))
+                    raise
+            except BaseException:
+                if owned:
+                    with contextlib.suppress(Exception):
+                        await _await_uninterruptible(self._retire_inner(dep_id))
+                else:
+                    await self._close_unowned(dep_id)
+                raise
+
+        assert dep_id is not None and ready_dep is not None
         try:
-            ready_dep = await _wait_deployment_ready_async(
-                self.user_client, dep_id, timeout_s=ready_timeout_s,
-                poll_interval_s=self._poll_interval_s, sleep_fn=self._sleep_fn,
-            )
             public_model_id = getattr(ready_dep, "public_model_id", None)
             if not (isinstance(public_model_id, str) and public_model_id.strip()):
                 raise RuntimeError(f"deployment {dep_id} reached ready without a public_model_id")
@@ -2006,21 +2200,54 @@ async def publish_deployment_weights(
             trainer, save_name, ttl_seconds=SAMPLER_EXPORT_TTL_S, timeout_s=save_timeout_s,
         )
         saved = time.monotonic()
+    save_elapsed = saved - started
+    deploy_started = saved
     artifact = await find_sampler_artifact_async(
         manager.user_client, uri=path, name=save_name,
         timeout_s=artifact_lookup_timeout_s, sleep_fn=sleep_fn,
     )
     label = display_name or save_name or (f"policy-v{policy_version}" if policy_version is not None else None)
-    handle, _, warmup_attempts = await manager.deploy_artifact(
-        str(artifact.artifact_id), display_name=label, weights_path=path,
-        ready_timeout_s=warmup_timeout_s, warmup_prompt_ids=warmup_prompt_ids,
-        warmup_timeout_s=warmup_timeout_s, ready_delay_s=ready_delay_s,
-        ready_retries=ready_retries, ready_backoff_s=ready_backoff_s, stream=stream,
-    )
+    try:
+        handle, _, warmup_attempts = await manager.deploy_artifact(
+            str(artifact.artifact_id), display_name=label, weights_path=path,
+            ready_timeout_s=warmup_timeout_s, warmup_prompt_ids=warmup_prompt_ids,
+            warmup_timeout_s=warmup_timeout_s, ready_delay_s=ready_delay_s,
+            ready_retries=ready_retries, ready_backoff_s=ready_backoff_s, stream=stream,
+        )
+    except _DeploymentStartupFailedError as exc:
+        if trainer is None:
+            raise
+        retry_name = _retry_save_name(
+            save_name=save_name, existing_weights_path=existing_weights_path,
+            display_name=display_name, policy_version=policy_version,
+        )
+        print(
+            f"[mint-cookbook] WARNING: deployment startup failed after in-place retries for "
+            f"artifact {artifact.artifact_id} ({exc}); re-exporting fresh sampler weights as {retry_name!r}",
+            file=sys.stderr, flush=True,
+        )
+        reexport_started = time.monotonic()
+        retry_path = await save_weights_only(
+            trainer, retry_name, ttl_seconds=SAMPLER_EXPORT_TTL_S, timeout_s=save_timeout_s,
+        )
+        reexport_done = time.monotonic()
+        save_elapsed += reexport_done - reexport_started
+        deploy_started = reexport_done
+        retry_artifact = await find_sampler_artifact_async(
+            manager.user_client, uri=retry_path, name=retry_name,
+            timeout_s=artifact_lookup_timeout_s, sleep_fn=sleep_fn,
+        )
+        retry_label = f"{label}-retry1" if label else retry_name
+        handle, _, warmup_attempts = await manager.deploy_artifact(
+            str(retry_artifact.artifact_id), display_name=retry_label, weights_path=retry_path,
+            ready_timeout_s=warmup_timeout_s, warmup_prompt_ids=warmup_prompt_ids,
+            warmup_timeout_s=warmup_timeout_s, ready_delay_s=ready_delay_s,
+            ready_retries=ready_retries, ready_backoff_s=ready_backoff_s, stream=stream,
+        )
     return PublishResult(
         sampler=handle.sampler,
-        save_s=saved - started,
-        ready_s=time.monotonic() - saved,
+        save_s=save_elapsed,
+        ready_s=time.monotonic() - deploy_started,
         warmup_attempts=warmup_attempts,
     )
 

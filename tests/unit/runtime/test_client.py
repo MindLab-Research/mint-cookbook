@@ -779,6 +779,30 @@ async def test_optim_step_parameters_reach_the_fake_trainer():
                                      "weight_decay": 0.0, "grad_clip_norm": 0.0}]
 
 
+def test_extract_optim_grad_norm():
+    fn = client.extract_optim_grad_norm
+    assert fn({"metrics": {"grad_norm": 1.25, "step": 1.0}, "grad_norm": 9.9}) == 1.25
+    assert fn({"metrics": {"grad_norm": 0}}) == 0.0
+    assert fn({"grad_norm": 2.5}) == 2.5
+    assert fn({"metrics": {"grad_norm": None}, "grad_norm": 3.0}) == 3.0
+    assert math.isnan(fn({"metrics": {"grad_norm": float("nan")}}))
+    assert fn({"metrics": {"grad_norm": float("inf")}}) == float("inf")
+    assert fn({"metrics": {"grad_norm": float("-inf")}}) == float("-inf")
+    for bad in (
+        None,
+        [],
+        "1.0",
+        {},
+        {"metrics": {}},
+        {"metrics": {"grad_norm": True}},
+        {"metrics": {"grad_norm": False}},
+        {"metrics": {"grad_norm": "1.25"}},
+        {"grad_norm": True},
+        {"grad_norm": "2.5"},
+    ):
+        assert fn(bad) is None
+
+
 # ===== Trainers, samplers, saves, sessions =====
 
 
@@ -1857,7 +1881,9 @@ async def test_p1_2_failed_unknown_and_route_ready_states(tmp_path):
         uc, poll_interval_s=0.0, stop_poll_interval_s=0.0, sleep_fn=no_sleep,
     ) as manager:
         with pytest.raises(RuntimeError, match="terminal state 'failed'"):
-            await manager.deploy_artifact(art.artifact_id, display_name="will-fail", ready_timeout_s=1200.0)
+            await manager.deploy_artifact(
+                art.artifact_id, display_name="will-fail", ready_timeout_s=1200.0, create_retries=0,
+            )
     assert not stop_called and uc.deployments.list().total == 0
 
     # 3. state="unknown" also deletes directly without calling stop, and empty raw keeps error message clean:
@@ -1884,10 +1910,181 @@ async def test_p1_2_failed_unknown_and_route_ready_states(tmp_path):
         uc, poll_interval_s=0.0, stop_poll_interval_s=0.0, sleep_fn=no_sleep,
     ) as manager:
         with pytest.raises(RuntimeError) as exc_raw:
-            await manager.deploy_artifact(art.artifact_id, display_name="will-fail-raw", ready_timeout_s=1200.0)
+            await manager.deploy_artifact(
+                art.artifact_id, display_name="will-fail-raw", ready_timeout_s=1200.0, create_retries=0,
+            )
     msg = str(exc_raw.value)
     assert "fleet_state='failed'" in msg and "last_error='no healthy replica in pool'" in msg
     assert not stop_called and uc.deployments.list().total == 0
+
+
+async def test_deploy_artifact_startup_failed_inplace_start_reexport_and_170063(tmp_path, capsys):
+    from mint_cookbook.runtime.fake import FakeUserClient
+
+    service = FakeServiceClient()
+    uc = FakeUserClient(service)
+    trainer = await create_trainer(service, MODEL, rank=8)
+    path = await save_weights_only(trainer, "startup-retry-v0")
+    art = await client.find_sampler_artifact_async(uc, uri=path)
+    ledger = tmp_path / "active_deployments.json"
+
+    created_ids: list[str] = []
+    start_calls: list[str] = []
+    deleted_ids: list[str] = []
+    real_create = uc.deployments.create
+    real_get = uc.deployments.get
+    real_start = uc.deployments.start
+    real_delete = uc.deployments.delete
+
+    def track_create(*, artifact_id: str, display_name: str | None = None, source: str | None = None):
+        dep = real_create(artifact_id=artifact_id, display_name=display_name, source=source)
+        created_ids.append(dep.deployment_id)
+        return dep
+
+    def get_with_error(dep_id: str):
+        dep = real_get(dep_id)
+        if dep.state == "failed":
+            dep.raw = {"fleet_state": "failed", "last_error": "lora_download_failed"}
+        return dep
+
+    def track_start(dep_id: str):
+        start_calls.append(dep_id)
+        return real_start(dep_id)
+
+    def track_delete(dep_id: str):
+        deleted_ids.append(dep_id)
+        return real_delete(dep_id)
+
+    uc.deployments.create = track_create
+    uc.deployments.get = get_with_error
+    uc.deployments.start = track_start
+    uc.deployments.delete = track_delete
+
+    # Case A: Layer 1 in-place deployments.start recovery (2 failed polls -> 3rd ready; 0 delete, 0 second create).
+    slept: list[float] = []
+
+    async def record_sleep(sec: float) -> None:
+        slept.append(sec)
+
+    uc.wait_ready_faults.extend(["failed", "failed"])
+    async with client.DeploymentLifecycleManager(
+        uc, state_file=ledger, poll_interval_s=0.0, stop_poll_interval_s=0.0, sleep_fn=record_sleep,
+    ) as manager:
+        handle, _, _ = await manager.deploy_artifact(
+            art.artifact_id, display_name="inplace-ok", create_retries=2, create_retry_delay_s=10.0,
+        )
+        assert len(created_ids) == 1
+        assert handle.deployment_id == created_ids[0]
+        assert start_calls == [created_ids[0], created_ids[0]]
+        assert deleted_ids == []  # zero deletes during in-place retry -> never triggers 170063
+        assert manager.active_deployment_ids == (created_ids[0],)
+        assert uc.deployments.list().total == 1
+        assert slept == [10.0, 20.0]
+    assert deleted_ids == created_ids
+    assert uc.deployments.list().total == 0
+    assert not ledger.exists()
+    err_text = capsys.readouterr().err
+    assert created_ids[0] in err_text
+    assert "attempt 1/3" in err_text and "attempt 2/3" in err_text
+    assert "deployments.start" in err_text
+    assert "fleet_state='failed'" in err_text and "lora_download_failed" in err_text
+
+    # Case B: Layer 1 exhaustion (3 consecutive failed) deletes the failed deployment (0 leak) and raises.
+    created_ids.clear()
+    start_calls.clear()
+    deleted_ids.clear()
+    uc.wait_ready_faults.extend(["failed", "failed", "failed"])
+    async with client.DeploymentLifecycleManager(
+        uc, state_file=ledger, poll_interval_s=0.0, stop_poll_interval_s=0.0, sleep_fn=no_sleep,
+    ) as manager:
+        with pytest.raises(RuntimeError, match="lora_download_failed"):
+            await manager.deploy_artifact(
+                art.artifact_id, display_name="inplace-exhaust", create_retries=2, create_retry_delay_s=0.0,
+            )
+        assert manager.active_deployment_ids == ()
+        assert uc.deployments.list().total == 0
+        assert not ledger.exists()
+    assert len(created_ids) == 1
+    assert start_calls == [created_ids[0], created_ids[0]]
+    assert deleted_ids == created_ids
+
+    # Case C: state="unknown" fails fast without calling deployments.start (0 start, 1 delete, 0 leak).
+    created_ids.clear()
+    start_calls.clear()
+    deleted_ids.clear()
+    uc.wait_ready_faults.append("unknown")
+    async with client.DeploymentLifecycleManager(
+        uc, state_file=ledger, poll_interval_s=0.0, stop_poll_interval_s=0.0, sleep_fn=no_sleep,
+    ) as manager:
+        with pytest.raises(RuntimeError, match="terminal state 'unknown'"):
+            await manager.deploy_artifact(
+                art.artifact_id, display_name="no-retry-unknown", create_retries=2, create_retry_delay_s=0.0,
+            )
+    assert len(created_ids) == 1 and start_calls == [] and deleted_ids == created_ids
+    assert uc.deployments.list().total == 0 and not ledger.exists()
+
+    # Case D: Layer 2 publish_deployment_weights re-exports fresh -retry1 artifact after in-place start exhaustion.
+    created_ids.clear()
+    start_calls.clear()
+    deleted_ids.clear()
+    uc.wait_ready_faults.extend(["failed", "failed", "failed"])
+    async with client.DeploymentLifecycleManager(
+        uc, state_file=ledger, poll_interval_s=0.0, stop_poll_interval_s=0.0,
+        create_retries=2, create_retry_delay_s=0.0, sleep_fn=no_sleep,
+    ) as manager:
+        pub = await client.publish_deployment_weights(
+            trainer, manager, 5, existing_weights_path=path, display_name="step5",
+            warmup_prompt_ids=[1], sleep_fn=no_sleep,
+        )
+        assert len(created_ids) == 2
+        assert start_calls == [created_ids[0], created_ids[0]]
+        assert deleted_ids == [created_ids[0]]  # first failed deployment already retired
+        assert pub.sampler.deployment_id == created_ids[1]
+        assert pub.sampler.artifact_id != art.artifact_id
+        reexported = uc.artifacts.get(pub.sampler.artifact_id)
+        assert reexported.name == "startup-retry-v0-retry1"
+        assert uc.deployments.list().total == 1
+        sampled = await sample_tokens_async(pub.sampler, [1, 2], {"max_tokens": 2}, stream=True)
+        assert sampled.tokens
+    assert uc.deployments.list().total == 0 and not ledger.exists()
+
+    # Case E: deployments.create encountering code=170063 backs off by 15s and succeeds once cleanup finishes.
+    class CleanupPendingAPIError(RuntimeError):
+        def __init__(self, code: int | str):
+            super().__init__(f"上一次删除仍在清理中，请稍后重试 code={code}")
+            self.code = code
+
+    slept.clear()
+    pending_errors = [CleanupPendingAPIError(170063), CleanupPendingAPIError("170063")]
+
+    def flaky_create(*, artifact_id: str, display_name: str | None = None, source: str | None = None):
+        if pending_errors:
+            raise pending_errors.pop(0)
+        return track_create(artifact_id=artifact_id, display_name=display_name, source=source)
+
+    uc.deployments.create = flaky_create
+    async with client.DeploymentLifecycleManager(
+        uc, state_file=ledger, poll_interval_s=0.0, stop_poll_interval_s=0.0, sleep_fn=record_sleep,
+    ) as manager:
+        handle, _, _ = await manager.deploy_artifact(art.artifact_id, display_name="after-170063")
+        assert handle.deployment_id and slept == [15.0, 15.0]
+    assert uc.deployments.list().total == 0 and not ledger.exists()
+
+    # Exhausting 170063 retries raises and clears pending_artifacts from the ledger:
+    def always_170063(*, artifact_id: str, display_name: str | None = None, source: str | None = None):
+        raise CleanupPendingAPIError(170063)
+
+    uc.deployments.create = always_170063
+    slept.clear()
+    async with client.DeploymentLifecycleManager(
+        uc, state_file=ledger, poll_interval_s=0.0, stop_poll_interval_s=0.0,
+        cleanup_pending_retries=2, cleanup_pending_delay_s=15.0, sleep_fn=record_sleep,
+    ) as manager:
+        with pytest.raises(CleanupPendingAPIError):
+            await manager.deploy_artifact(art.artifact_id, display_name="stuck-170063")
+        assert slept == [15.0, 15.0]
+        assert not ledger.exists()
+    assert uc.deployments.list().total == 0
 
 
 async def test_p1_4_non_stream_read_timeout_exceeds_stream_idle_timeout_and_p1_5_trust_env_false(monkeypatch):
