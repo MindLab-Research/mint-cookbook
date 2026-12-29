@@ -43,6 +43,7 @@ owns it. `tests/smoke/test_sync_rl.py` is the executable manual, and `README.md`
 │   └── README.md
 ├── experiments/                # incubator: free-form control flow
 │   ├── README.md
+│   ├── cvdp-agentic-rl/        # GRPO on CVDP tasks, with EvalHub running claude-code
 │   └── single-turn-rl/         # single-prompt GRPO with a local score table
 │       ├── README.md
 │       ├── task.py

@@ -30,3 +30,4 @@ An experiment can do either without the other; see `docs/architecture.md`.
 ## Experiments
 
 - `experiments/single-turn-rl/`: single-prompt GRPO with a local score table.
+- `experiments/cvdp-agentic-rl/`: GRPO on CVDP tasks, with EvalHub running `claude-code`.
