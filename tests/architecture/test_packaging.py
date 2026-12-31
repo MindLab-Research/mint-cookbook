@@ -265,7 +265,7 @@ def test_installed_wheel_imports_away_from_the_checkout_and_declares_the_sdk(dis
     installed = sorted(p.name for p in site.iterdir())
     assert len(installed) == 2 and installed[0] == "mint_cookbook" and installed[1].endswith(".dist-info")
     requires = [line.split(":", 1)[1].strip() for line in metadata.splitlines() if line.startswith("Requires-Dist:")]
-    assert [r for r in requires if "extra ==" not in r] == ["mind-recursive>=0.3.11"]
+    assert [r for r in requires if "extra ==" not in r] == ["mind-recursive<0.4.0,>=0.3.11"]
     code = (
         "import sys\n"
         f"sys.path.insert(0, {str(site)!r})\n"
