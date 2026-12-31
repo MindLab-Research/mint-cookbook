@@ -94,7 +94,7 @@ def supported_models(*, previewable_only: bool = True) -> list[RenderModel]:
 def resolve_model(model_name: str) -> RenderModel:
     """精确匹配已知名字/alias；数字上下文后缀仅影响渲染解析。"""
     name = model_name.strip().lower()
-    candidates = (name, re.sub(r":[1-9][0-9]*k?$", "", name))
+    candidates = (name, re.sub(r":(?:[1-9][0-9]*k?|1m)$", "", name))
     for candidate in candidates:
         for model in _MODELS:
             if candidate in (model.name.lower(), *(alias.lower() for alias in model.aliases)):

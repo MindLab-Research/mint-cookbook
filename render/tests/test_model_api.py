@@ -30,11 +30,24 @@ def test_context_suffix_only_changes_render_lookup():
         mint_render.resolve_model("deepseek-ai/DeepSeek-V4.1-Flash-unknown:512K")
 
 
+@pytest.mark.parametrize("suffix", [":1M", ":1m", ":1024K", ":1048576"])
+def test_context_suffix_on_deepseek_alias(suffix):
+    alias = "deepseek-ai/DeepSeek-V4.1-Flash-1214"
+    assert mint_render.resolve_model(alias + suffix) == mint_render.resolve_model(alias)
+
+
+@pytest.mark.parametrize("suffix", [":0M", ":1MB", ":1M:other"])
+def test_invalid_context_suffix_is_not_an_alias(suffix):
+    with pytest.raises(mint_render.RendererError):
+        mint_render.resolve_model("deepseek-ai/DeepSeek-V4.1-Flash-1214" + suffix)
+
+
 def test_new_render_binding_is_owned_by_cookbook(monkeypatch):
     from mint_render import models
-    model = RenderModel("vendor/new-model", "Qwen/Qwen3.8-27B", "MindLab/qwen38")
+    model = RenderModel("vendor/new-model", "Qwen/Qwen3.8-27B", "MindLab/qwen38", ("mock-model:1M",))
     monkeypatch.setattr(models, "_MODELS", (*models._MODELS, model))
     assert mint_render.resolve_model(model.name) == model
+    assert mint_render.resolve_model("mock-model:1M") == model
 
 
 def test_render_model_adapts_reasoning_without_mutating_input():
