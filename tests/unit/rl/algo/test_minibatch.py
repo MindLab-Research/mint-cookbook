@@ -81,6 +81,20 @@ def test_token_mean_normalises_over_the_whole_episode_across_its_segments():
     assert sum(weights(short)) == pytest.approx(1.0)
 
 
+def test_seq_mean_token_mean_weighs_episodes_equally_and_sums_to_one():
+    datums = build_minibatch_datums(
+        [member([segmented("a", 1.0), episode("b", 0.0, 2)], [1.0, -1.0])],
+        CONFIG,
+        token_reduction="seq_mean_token_mean",
+    )
+    first, second, short = datums
+    assert sum(weights(first)) + sum(weights(second)) == pytest.approx(0.5)
+    assert sum(weights(short)) == pytest.approx(0.5)
+    assert sum(sum(weights(d)) for d in datums) == pytest.approx(1.0)
+    assert weights(first) == pytest.approx([0.0, 1 / 16, 1 / 16, 0.0, 1 / 16])
+    assert weights(short) == pytest.approx([0.0, 1 / 4, 1 / 4])
+
+
 def test_batch_token_mean_normalises_over_the_whole_mini_batch():
     members = [member([segmented("a", 1.0), episode("b", 0.0, 2)], [1.0, -1.0]),
                member([episode("c", 1.0, 6)], [0.5])]
@@ -133,3 +147,16 @@ def test_linear_warm_up_in_optimizer_steps():
     assert [warmup_learning_rate(1e-4, step, 4) for step in (1, 2, 4, 9)] == pytest.approx(
         [2.5e-5, 5e-5, 1e-4, 1e-4])
     assert warmup_learning_rate(1e-4, 1, 0) == 1e-4 and warmup_learning_rate(1e-4, 1, -3) == 1e-4
+
+
+def test_compute_learning_rate_schedules():
+    from mint_cookbook.rl.algo import compute_learning_rate
+
+    assert compute_learning_rate(2e-4, 1, 10, schedule="cosine", warmup_steps=2, min_ratio=0.1) == pytest.approx(1e-4)
+    assert compute_learning_rate(2e-4, 2, 10, schedule="cosine", warmup_steps=2, min_ratio=0.1) == pytest.approx(2e-4)
+    assert compute_learning_rate(2e-4, 6, 10, schedule="cosine", warmup_steps=2, min_ratio=0.1) == pytest.approx(1.1e-4)
+    assert compute_learning_rate(2e-4, 10, 10, schedule="cosine", warmup_steps=2, min_ratio=0.1) == pytest.approx(2e-5)
+    assert compute_learning_rate(1e-4, 5, 10, schedule="linear", warmup_steps=0, min_ratio=0.2) == pytest.approx(6e-5)
+    assert compute_learning_rate(1e-4, 9, 10, schedule="constant", warmup_steps=0, min_ratio=0.1) == pytest.approx(1e-4)
+    with pytest.raises(ValueError, match="unsupported lr schedule"):
+        compute_learning_rate(1e-4, 1, 10, schedule="poly")

@@ -320,6 +320,53 @@ def test_ratio_stats_mask_clamp_and_empty():
     assert RatioStats().aggregate()["ess"] == 0.0 and RatioStats().aggregate()["n_tokens"] == 0.0
 
 
+def test_resolve_loss_config_defaults_and_validation():
+    from mint_cookbook.rl.algo import resolve_loss_config
+
+    cfg, w = resolve_loss_config()
+    assert w == "mis" and cfg.mask_low == 0.5 and cfg.mask_high == 5.0 and not cfg.score_centering
+    cfg_sc, w_sc = resolve_loss_config(score_centering=True, sc_k=20)
+    assert w_sc == "none" and cfg_sc.score_centering and cfg_sc.topk_sample_logprobs == 20
+    cfg_sc_mis, w_sc_mis = resolve_loss_config(weighting="mis", mask_low=0.5, mask_high=2.0, score_centering=True)
+    assert w_sc_mis == "mis" and cfg_sc_mis.mask_high == 2.0 and cfg_sc_mis.topk_sample_logprobs == 20
+    cfg_tis, w_tis = resolve_loss_config(weighting="tis")
+    assert w_tis == "tis" and cfg_tis.truncate_at == 2.0
+    cfg_ppo, w_ppo = resolve_loss_config(loss_fn="ppo", clip_low=0.8, clip_high=1.2)
+    assert w_ppo == "none" and cfg_ppo.loss_fn == "ppo"
+    with pytest.raises(ValueError, match="importance_sampling only"):
+        resolve_loss_config(loss_fn="cispo", score_centering=True)
+    with pytest.raises(ValueError, match="cannot be combined"):
+        resolve_loss_config(weighting="none", mask_low=0.5)
+
+
+def test_check_pre_optim_gate_blocks_nan_zero_mis_and_kl_spike():
+    from mint_cookbook.rl.algo import check_pre_optim_gate
+
+    d = build_rl_datums(single(), 1.0, OffPolicyConfig())[0]
+    ok = check_pre_optim_gate([d], [[0.0, 0.0, -0.5, -0.25]], mask_low=0.5, mask_high=2.0, max_kl=0.025)
+    assert ok.ok and ok.unmasked_tokens == 2 and ok.kl == pytest.approx(0.0)
+
+    nan_res = check_pre_optim_gate(
+        [d], [[0.0, 0.0, float("nan"), -0.25]], mask_low=0.5, mask_high=2.0, max_kl=0.025,
+    )
+    assert not nan_res.ok and "non-finite" in (nan_res.reason or "") and nan_res.non_finite_count == 1
+
+    zero_mis = check_pre_optim_gate(
+        [d], [[0.0, 0.0, -5.0, -5.0]], mask_low=0.5, mask_high=2.0, max_kl=100.0,
+    )
+    assert not zero_mis.ok and "zero unmasked MIS tokens" in (zero_mis.reason or "")
+
+    high_kl = check_pre_optim_gate(
+        [d], [[0.0, 0.0, -0.65, -0.40]], mask_low=0.5, mask_high=2.0, max_kl=0.025, check_kl=True,
+    )
+    assert not high_kl.ok and "KL" in (high_kl.reason or "")
+    # Off-policy mini-batch (check_kl=False) skips KL gate while still enforcing finite & unmasked tokens.
+    off_ok = check_pre_optim_gate(
+        [d], [[0.0, 0.0, -0.65, -0.40]], mask_low=0.5, mask_high=2.0, max_kl=0.025, check_kl=False,
+    )
+    assert off_ok.ok
+
+
 # ===== Iron rule 3: no hidden channel =====
 
 

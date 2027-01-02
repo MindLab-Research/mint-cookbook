@@ -14,12 +14,25 @@ from collections.abc import Sequence
 from typing import Any, overload
 
 
+def _numpy_dtype_for_typecode(np: Any, typecode: str) -> Any:
+    if typecode == "q":
+        return np.int64
+    if typecode == "i":
+        return np.dtype(f"i{array('i').itemsize}")
+    if typecode == "f":
+        return np.float32
+    if typecode == "d":
+        return np.float64
+    raise ValueError(f"unsupported PackedRows typecode: {typecode!r}")
+
+
 class PackedRows(Sequence[list[int] | list[float]]):
     """Compact 2-D ``[rows, width]`` numeric sequence backed by contiguous ``array`` storage.
 
-    Active spans live in one flat C ``array`` (``'q'`` for int64 token ids, ``'d'`` for float64 logprobs)
-    and unlisted prompt/observation rows resolve lazily from ``_pad``, avoiding millions of Python list and
-    scalar objects on long trajectories while indexing and comparing like ``list[list]``.
+    Active spans live in one flat C ``array`` (``'i'``/``'q'`` for int32/int64 token ids, ``'f'``/``'d'``
+    for float32/float64 logprobs) and unlisted prompt/observation rows resolve lazily from ``_pad``,
+    avoiding millions of Python list and scalar objects on long trajectories while indexing and comparing
+    like ``list[list]``.
     """
 
     __slots__ = ("typecode", "rows", "width", "_data", "_pad", "_spans", "_starts", "_dense")
@@ -45,7 +58,7 @@ class PackedRows(Sequence[list[int] | list[float]]):
     def from_numpy(cls, arr: Any, typecode: str) -> PackedRows:
         import numpy as np
 
-        np_dtype = np.int64 if typecode == "q" else np.float64
+        np_dtype = _numpy_dtype_for_typecode(np, typecode)
         contiguous = np.ascontiguousarray(arr, dtype=np_dtype)
         rows, width = contiguous.shape if contiguous.ndim == 2 else (len(contiguous), 0)
         buf = array(typecode)
@@ -133,7 +146,7 @@ class PackedRows(Sequence[list[int] | list[float]]):
     def to_numpy(self, dtype: Any = None) -> Any:
         import numpy as np
 
-        src_dtype = np.int64 if self.typecode == "q" else np.float64
+        src_dtype = _numpy_dtype_for_typecode(np, self.typecode)
         target_dtype = src_dtype if dtype is None else np.dtype(dtype)
         if self.rows == 0 or self.width == 0:
             return np.empty((self.rows, self.width), dtype=target_dtype)

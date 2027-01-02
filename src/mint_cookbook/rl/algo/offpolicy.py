@@ -128,9 +128,13 @@ def _sanitize_packed(ids: PackedRows, lps: PackedRows, width: int, pad_logprob: 
     import numpy as np
 
     rows = len(ids)
+    id_code = ids.typecode if ids.typecode in ("i", "q") else "i"
+    lp_code = lps.typecode if lps.typecode in ("f", "d") else "f"
     if rows == 0 or width == 0:
-        return PackedRows("q", rows, width), PackedRows("d", rows, width)
-    ids_np, lps_np = ids.to_numpy(np.int64), lps.to_numpy(np.float64)
+        return PackedRows(id_code, rows, width), PackedRows(lp_code, rows, width)
+    id_np_dtype = np.int32 if id_code == "i" else np.int64
+    lp_np_dtype = np.float32 if lp_code == "f" else np.float64
+    ids_np, lps_np = ids.to_numpy(id_np_dtype), lps.to_numpy(lp_np_dtype)
     live = np.isfinite(lps_np) & (lps_np > pad_logprob) & (ids_np >= 0)
     bad = live & (lps_np > LOGPROB_ROUNDING_EPS)
     if np.any(bad):
@@ -138,16 +142,20 @@ def _sanitize_packed(ids: PackedRows, lps: PackedRows, width: int, pad_logprob: 
         raise ValueError(f"top-k logprob {float(lps_np[r, c])} for token {int(ids_np[r, c])} is positive: "
                          "not a log-probability")
     if ids.width == width:  # the common case: rows that are already clean pass through vectorised
-        ids_out, lps_out = ids_np.copy(), np.minimum(lps_np, 0.0)
         distinct = np.all(np.diff(np.sort(ids_np, axis=1), axis=1) != 0, axis=1) if width > 1 else True
         dirty = np.flatnonzero(~(np.all(live, axis=1) & distinct))
+        if len(dirty) == 0 and ids._dense and lps._dense and not np.any(lps_np > 0.0):
+            return ids, lps
+        ids_out = ids_np
+        lps_out = np.minimum(lps_np, lp_np_dtype(0.0), out=lps_np)
     else:
-        ids_out, lps_out = np.empty((rows, width), dtype=np.int64), np.empty((rows, width), dtype=np.float64)
+        ids_out = np.empty((rows, width), dtype=id_np_dtype)
+        lps_out = np.empty((rows, width), dtype=lp_np_dtype)
         dirty = range(rows)
     for index in dirty:
         ids_out[index], lps_out[index] = _sanitize_row(ids_np[index].tolist(), lps_np[index].tolist(), width,
                                                        pad_logprob)
-    return PackedRows.from_numpy(ids_out, "q"), PackedRows.from_numpy(lps_out, "d")
+    return PackedRows.from_numpy(ids_out, id_code), PackedRows.from_numpy(lps_out, lp_code)
 
 
 def sanitize_topk_head(token_ids: Sequence[Sequence[int]], logprobs: Sequence[Sequence[float]], vocab_size: int,
@@ -200,6 +208,69 @@ def build_loss_fn_config(config: OffPolicyConfig) -> dict[str, float]:
     return out
 
 
+def resolve_loss_config(
+    *,
+    loss_fn: str = "importance_sampling",
+    weighting: str | None = None,
+    mask_low: float | None = None,
+    mask_high: float | None = None,
+    truncate_at: float | None = None,
+    score_centering: bool = False,
+    sc_k: int = 20,
+    clip_low: float = 0.8,
+    clip_high: float = 1.2,
+) -> tuple[OffPolicyConfig, str]:
+    """Build ``OffPolicyConfig`` using Fireworks defaults for MIS / TIS / SC and PPO / CISPO."""
+    if loss_fn != "importance_sampling":
+        if score_centering or weighting is not None or any(
+            v is not None for v in (mask_low, mask_high, truncate_at)
+        ):
+            raise ValueError(
+                f"--score-centering / --weighting / --mask-low / --mask-high / --truncate-at "
+                f"apply to --loss-fn importance_sampling only, not {loss_fn!r}"
+            )
+        return OffPolicyConfig(
+            loss_fn=loss_fn,
+            clip_low_threshold=clip_low,
+            clip_high_threshold=clip_high,
+        ), "none"
+
+    if weighting is None:
+        if mask_low is not None or mask_high is not None:
+            weighting = "mis"
+        elif truncate_at is not None:
+            weighting = "tis"
+        elif score_centering:
+            # Fireworks rl-custom-loss.md: score centering defaults to weighting="none".
+            weighting = "none"
+        else:
+            weighting = "mis"
+
+    if weighting == "none":
+        if any(v is not None for v in (mask_low, mask_high, truncate_at)):
+            raise ValueError("--weighting none cannot be combined with --mask-low / --mask-high / --truncate-at")
+    elif weighting == "mis":
+        if mask_low is None:
+            mask_low = 0.5
+        if mask_high is None:
+            mask_high = 5.0
+    elif weighting == "tis":
+        if truncate_at is None:
+            truncate_at = 2.0
+    else:
+        raise ValueError(f"unsupported weighting: {weighting!r}")
+
+    topk = sc_k if score_centering else None
+    return OffPolicyConfig(
+        loss_fn="importance_sampling",
+        mask_low=mask_low,
+        mask_high=mask_high,
+        truncate_at=truncate_at,
+        score_centering=score_centering,
+        topk_sample_logprobs=topk,
+    ), weighting
+
+
 def _segment_heads(trajectory: Trajectory, arrays: TokenArrays, config: OffPolicyConfig,
                    vocab_size: int | None) -> tuple[PackedRows, PackedRows]:
     """``sampler_topk_*`` for one segment: sanitised rows at supervised positions, pad rows elsewhere."""
@@ -208,7 +279,8 @@ def _segment_heads(trajectory: Trajectory, arrays: TokenArrays, config: OffPolic
     width = int(config.topk_sample_logprobs or 0)
     if width > vocab_size:
         raise ValueError(f"top-k width {width} exceeds vocab_size {vocab_size}: cannot pad with distinct ids")
-    id_buf, lp_buf = array("q"), array("d")
+    id_buf: array | None = None
+    lp_buf: array | None = None
     spans: list[tuple[int, int, int]] = []
     stored = 0
     for span in arrays.spans:
@@ -221,14 +293,25 @@ def _segment_heads(trajectory: Trajectory, arrays: TokenArrays, config: OffPolic
         if len(head) != span.end - span.start:
             raise ValueError(f"{trajectory.rollout_id} turn {span.turn}: top-k head rows do not match response tokens")
         ids, lps = sanitize_topk_head(head.token_ids, head.logprobs, vocab_size, config.pad_logprob, k=width)
+        if id_buf is None:
+            id_buf = array(ids.typecode)
+            lp_buf = array(lps.typecode)
+        assert lp_buf is not None
+        if ids.typecode != id_buf.typecode:
+            id_buf = array("q", id_buf)
+        if lps.typecode != lp_buf.typecode:
+            lp_buf = array("d", lp_buf)
         id_buf.extend(ids.flat())
         lp_buf.extend(lps.flat())
         spans.append((span.start - 1, span.end - 1, stored))
         stored += span.end - span.start
+    if id_buf is None or lp_buf is None:
+        id_buf, lp_buf = array("i"), array("f")
     rows = len(arrays.full_tokens) - 1
-    pad_ids, pad_lps = array("q", range(width)), array("d", [float(config.pad_logprob)]) * width
-    return (PackedRows("q", rows, width, id_buf, pad_ids, tuple(spans)),
-            PackedRows("d", rows, width, lp_buf, pad_lps, tuple(spans)))
+    pad_ids = array(id_buf.typecode, range(width))
+    pad_lps = array(lp_buf.typecode, [float(config.pad_logprob)]) * width
+    return (PackedRows(id_buf.typecode, rows, width, id_buf, pad_ids, tuple(spans)),
+            PackedRows(lp_buf.typecode, rows, width, lp_buf, pad_lps, tuple(spans)))
 
 
 def build_rl_datums(trajectory: Trajectory, advantage: float, config: OffPolicyConfig, *,
@@ -271,6 +354,67 @@ def build_rl_datums(trajectory: Trajectory, advantage: float, config: OffPolicyC
         datums.append(RLDatum(model_input=full[:-1], loss_fn_inputs=inputs, rollout_id=trajectory.rollout_id,
                               segment_idx=segment_idx))
     return datums
+
+
+@dataclass(frozen=True)
+class PreOptimGateResult:
+    """Result of pre-optimizer safety checks on a ``forward_backward`` pass."""
+
+    ok: bool
+    reason: str | None
+    kl: float
+    unmasked_tokens: int
+    total_tokens: int
+    non_finite_count: int
+
+
+def check_pre_optim_gate(
+    datums: Sequence[Any],
+    trainer_logprobs: Sequence[Sequence[float]],
+    *,
+    mask_low: float | None = None,
+    mask_high: float | None = None,
+    max_kl: float | None = None,
+    check_kl: bool = True,
+) -> PreOptimGateResult:
+    """Verify finite logprobs, surviving MIS tokens, and (for lag=0) bounded KL before ``optim_step``."""
+    low = -math.inf if mask_low is None else float(mask_low)
+    high = math.inf if mask_high is None else float(mask_high)
+    total = unmasked = non_finite = 0
+    kl_sum = 0.0
+    for datum, tr_lps in zip(datums, trainer_logprobs, strict=True):
+        samp_lps = datum.loss_fn_inputs["logprobs"]
+        weights = datum.loss_fn_inputs["weights"]
+        for q, p, w in zip(samp_lps, tr_lps, weights, strict=True):
+            if w <= 0:
+                continue
+            total += 1
+            pf, qf = float(p), float(q)
+            if not (math.isfinite(pf) and math.isfinite(qf)):
+                non_finite += 1
+                continue
+            delta = pf - qf
+            kl_sum -= delta
+            ratio = math.exp(max(-LOG_RATIO_CLAMP, min(LOG_RATIO_CLAMP, delta)))
+            if low <= ratio <= high:
+                unmasked += 1
+    if non_finite > 0:
+        return PreOptimGateResult(
+            False, f"non-finite trainer/sampler logprobs ({non_finite} tokens) before optim_step",
+            math.nan, unmasked, total, non_finite,
+        )
+    if total == 0 or unmasked == 0:
+        return PreOptimGateResult(
+            False, f"zero unmasked MIS tokens ({unmasked}/{total}) before optim_step",
+            0.0, unmasked, total, 0,
+        )
+    kl = kl_sum / total
+    if check_kl and max_kl is not None and max_kl > 0 and kl > max_kl:
+        return PreOptimGateResult(
+            False, f"lag=0 train-infer KL {kl:.5f} exceeds circuit breaker {max_kl:.5f} before optim_step",
+            kl, unmasked, total, 0,
+        )
+    return PreOptimGateResult(True, None, kl, unmasked, total, 0)
 
 
 class RatioStats:

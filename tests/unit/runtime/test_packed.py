@@ -68,3 +68,13 @@ def test_numpy_round_trip_and_dtype_conversion():
 def test_flat_of_a_dense_table_is_the_stored_buffer():
     rows = dense()
     assert rows.flat() is rows._data and rows.flat().tolist() == [1, 2, 3, 4, 5, 6]
+
+
+def test_compact_int32_and_float32_halve_storage_and_round_trip():
+    ids = PackedRows.from_numpy(np.array([[10, 200000], [3, 4]], dtype=np.int64), "i")
+    lps = PackedRows.from_numpy(np.array([[-0.1, -99999.0], [-0.5, -1.25]], dtype=np.float64), "f")
+    assert ids.flat().itemsize == 4 and lps.flat().itemsize == 4
+    assert ids.to_numpy(np.int64).dtype == np.int64 and ids.to_numpy(np.int64).tolist() == [[10, 200000], [3, 4]]
+    assert lps.to_numpy(np.float32).dtype == np.float32
+    assert lps[0] == pytest.approx([-0.1, -99999.0], abs=1e-6)
+    assert lps[1] == pytest.approx([-0.5, -1.25], abs=1e-6)

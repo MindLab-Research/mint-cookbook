@@ -455,7 +455,8 @@ async def test_sample_stream_sends_real_sdk_objects_and_assembles_multi_chunk_ev
     assert isinstance(sampled.topk_token_ids, PackedRows) and isinstance(sampled.topk_logprobs, PackedRows)
     assert sampled.topk_token_ids == [[7, 0], [8, 9], [10, 11]]
     assert sampled.topk_logprobs[0][0] == pytest.approx(-0.1) and sampled.topk_logprobs[0][1] == float("-inf")
-    assert list(sampled.topk_logprobs)[1:] == [[-0.2, -1.5], [-0.3, -2.0]]
+    assert sampled.topk_logprobs[1] == pytest.approx([-0.2, -1.5], abs=1e-6)
+    assert sampled.topk_logprobs[2] == pytest.approx([-0.3, -2.0], abs=1e-6)
     assert sampler.closed == 1
 
     # topk_sample_logprobs=0 omits topk_sample_logprobs from stream kwargs.
@@ -482,7 +483,8 @@ async def test_sample_non_streaming_fallback_sends_real_sdk_objects_and_reads_re
     assert (sampled.tokens, sampled.logprobs, sampled.stop_reason) == ([7, 8], [-0.1, -0.2], "length")
     assert sampled.prompt_cache_hit_tokens == 3
     assert sampled.topk_token_ids == [[7, 0], [8, 9]]  # the SDK's (0, -99999.0) pad is kept: sanitise later
-    assert sampled.topk_logprobs == [[-0.1, -99999.0], [-0.2, -1.5]]
+    assert sampled.topk_logprobs[0] == pytest.approx([-0.1, -99999.0], abs=1e-6)
+    assert sampled.topk_logprobs[1] == pytest.approx([-0.2, -1.5], abs=1e-6)
 
 
 async def test_streaming_requires_sample_stream_async_and_fleet_model_id_without_silent_fallback():
@@ -517,7 +519,7 @@ async def test_multi_sequence_interleaved_stream_assembly():
         assert got.tokens == want.tokens and got.logprobs == want.logprobs and got.stop_reason == want.stop_reason
         assert got.request_id and got.topk_token_ids is not None and got.topk_logprobs is not None
         assert list(got.topk_token_ids.flat()) == want.topk_logprobs.token_ids
-        assert list(got.topk_logprobs.flat()) == want.topk_logprobs.logprobs
+        assert list(got.topk_logprobs.flat()) == pytest.approx(want.topk_logprobs.logprobs, abs=1e-5)
 
 
 @pytest.mark.parametrize(("fault", "pattern"), [
@@ -2238,3 +2240,46 @@ async def test_p2_warmup_404_retry_retry_after_bool_null_logprobs_and_unowned_de
     uc.deployments.stop(ext_dep.deployment_id)
     uc.deployments.delete(ext_dep.deployment_id)
     assert uc.deployments.list().total == 0
+
+
+def test_fenced_session_lost_and_ssl_eof_error_classifiers():
+    import ssl
+
+    class FakeFenced422(Exception):
+        status = 422
+
+    class FakeGone410(Exception):
+        status = 410
+
+    class APIConnectionError(Exception):
+        pass
+
+    assert client.is_fenced_error(FakeFenced422("resource train:0 is fenced (availability=blocked)")) is True
+    assert client.is_fenced_error(RuntimeError("work cancelled on worker")) is True
+    assert client.is_fenced_error(ValueError("bad input")) is False
+
+    assert client.is_session_lost_error(FakeGone410("gone")) is True
+    assert client.is_session_lost_error(RuntimeError("session_not_found")) is True
+    assert client.is_session_lost_error(RuntimeError("idempotency conflict: resource sequence already exists")) is True
+    assert client.is_session_lost_error(ValueError("bad input")) is False
+
+    assert client.is_transient_error(ssl.SSLError("EOF occurred in violation of protocol")) is True
+    assert client.is_transient_error(RuntimeError("[SSL: UNEXPECTED_EOF_WHILE_READING]")) is True
+    assert client.is_transient_error(APIConnectionError("connection reset")) is True
+
+
+def test_circuit_breaker_consecutive_and_window_thresholds():
+    cb = client.CircuitBreaker(max_consecutive=2, max_failure_rate=0.5, window_size=4, min_observations=4)
+    cb.observe(True)
+    cb.observe(False)
+    assert cb.consecutive_failures == 0
+    cb.observe(True)
+    with pytest.raises(client.CircuitBreakerError, match="consecutive infrastructure failures"):
+        cb.observe(True)
+
+    cb_rate = client.CircuitBreaker(max_consecutive=5, max_failure_rate=0.5, window_size=4, min_observations=4)
+    cb_rate.observe(True)
+    cb_rate.observe(False)
+    cb_rate.observe(False)
+    with pytest.raises(client.CircuitBreakerError, match="infra failure rate"):
+        cb_rate.observe(True)

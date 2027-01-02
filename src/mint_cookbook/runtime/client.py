@@ -68,6 +68,25 @@ TRANSIENT_STREAM_ERROR_MARKERS = (
     "stream ended before [DONE]",
     "missing sequence finish before [DONE]",
 )
+TRANSIENT_TRANSPORT_ERROR_MARKERS = (
+    "unexpected_eof_while_reading",
+    "unexpected eof while reading",
+    "eof occurred in violation of protocol",
+)
+FENCED_ERROR_MARKERS = (
+    "is fenced",
+    "availability=blocked",
+    "work cancelled",
+    "work canceled",
+)
+SESSION_LOST_MARKERS = (
+    "status=410",
+    "session_not_found",
+    "session is finished or lost",
+    "lost connection",
+    "idempotency conflict",
+    "resource sequence already exists",
+)
 SDK_PAD_ID, SDK_PAD_LOGPROB = 0, -99999.0  # an empty cell of ``mind_recursive.TopkLogprobs``
 RETRYABLE_HTTP_STATUS = (408, 429)  # request timeout, rate limit
 COMPLETIONS_ALLOWED_PARAMS = frozenset({"max_tokens", "temperature", "top_p", "top_k", "seed", "stop", "stop_tokens"})
@@ -106,6 +125,54 @@ class StreamTruncatedError(RuntimeError):
     def __init__(self, message: str, *, request_id: str | None = None):
         super().__init__(message)
         self.request_id = request_id
+
+
+class CircuitBreakerError(RuntimeError):
+    """Raised when consecutive or windowed infrastructure failures exceed configured limits."""
+
+
+class CircuitBreaker:
+    """Thread-safe Fireworks-aligned infrastructure failure breaker; parser discards never trip it."""
+
+    def __init__(
+        self,
+        *,
+        max_consecutive: int = 5,
+        max_failure_rate: float = 0.5,
+        window_size: int = 20,
+        min_observations: int | None = None,
+    ) -> None:
+        import threading
+        from collections import deque
+
+        self.max_consecutive = max(0, int(max_consecutive))
+        self.max_failure_rate = float(max_failure_rate)
+        self.window_size = max(1, int(window_size))
+        self.min_observations = self.window_size if min_observations is None else max(1, int(min_observations))
+        self._lock = threading.Lock()
+        self.window: deque[bool] = deque(maxlen=self.window_size)
+        self.consecutive_failures = 0
+        self.total_failures = 0
+
+    def observe(self, is_infra_failure: bool) -> None:
+        with self._lock:
+            self.window.append(bool(is_infra_failure))
+            if is_infra_failure:
+                self.consecutive_failures += 1
+                self.total_failures += 1
+            else:
+                self.consecutive_failures = 0
+            if self.max_consecutive > 0 and self.consecutive_failures >= self.max_consecutive:
+                raise CircuitBreakerError(
+                    f"circuit breaker tripped: {self.consecutive_failures} consecutive infrastructure failures"
+                )
+            if len(self.window) >= self.min_observations:
+                rate = sum(self.window) / len(self.window)
+                if rate >= self.max_failure_rate:
+                    raise CircuitBreakerError(
+                        f"circuit breaker tripped: infra failure rate {rate:.2f} >= {self.max_failure_rate:.2f} "
+                        f"over last {len(self.window)} rollouts"
+                    )
 
 
 class CompletionsAPIError(RuntimeError):
@@ -273,6 +340,71 @@ async def close_service_client(service_client: Any, status: str = "success", det
     await call_async(service_client.aclose(status, detail), timeout_s=timeout_s, what="aclose")
 
 
+def expand_sample_stream_pool(service_client: Any, max_connections: int) -> None:
+    """Raise the live SDK ``sample-stream`` httpx pool above 64 while keeping HTTP/2, timeouts, and keepalive."""
+    async_transport_attr = getattr(service_client, "async_transport", None)
+    if async_transport_attr is None or max_connections <= 0:
+        return
+    import types
+
+    import httpx
+
+    transport = async_transport_attr() if callable(async_transport_attr) else async_transport_attr
+    if transport is None:
+        return
+    if getattr(transport, "_clients", None):
+        raise RuntimeError("sample-stream pool must be raised before the first sample")
+    original = transport._client
+    config = transport._config
+    client_options = getattr(transport, "_client_options", None)
+
+    def _client(self: Any, pool: str, base_url: str) -> Any:
+        if pool != "sample-stream":
+            return original(pool, base_url)
+        if self._closed:
+            raise RuntimeError("transport is closed")
+        key = f"{pool}:{base_url}"
+        client = self._clients.get(key)
+        if client is None:
+            limits = httpx.Limits(
+                max_connections=max_connections, max_keepalive_connections=max_connections,
+            )
+            if callable(client_options):
+                options = dict(client_options(pool, asynchronous=True))
+                options["limits"] = limits
+                if "transport" in options:
+                    old_transport = options.pop("transport")
+                    sock_opts = getattr(getattr(old_transport, "_pool", None), "_socket_options", None)
+                    transport_kwargs: dict[str, Any] = {
+                        "limits": limits,
+                        "http2": options.get("http2", False),
+                        "trust_env": options.get("trust_env", config.trust_env),
+                    }
+                    if sock_opts is not None:
+                        transport_kwargs["socket_options"] = sock_opts
+                    options["transport"] = httpx.AsyncHTTPTransport(**transport_kwargs)
+                client = httpx.AsyncClient(
+                    base_url=base_url,
+                    **options,
+                    follow_redirects=False,
+                    headers={"Accept-Encoding": "identity"},
+                )
+            else:
+                read_timeout = getattr(config, "stream_read_timeout", config.timeout)
+                client = httpx.AsyncClient(
+                    base_url=base_url,
+                    timeout=httpx.Timeout(config.timeout, connect=config.connect_timeout, read=read_timeout),
+                    trust_env=config.trust_env,
+                    follow_redirects=False,
+                    limits=limits,
+                    headers={"Accept-Encoding": "identity"},
+                )
+            self._clients[key] = client
+        return client
+
+    transport._client = types.MethodType(_client, transport)
+
+
 async def call_async(awaitable: Awaitable[T], *, timeout_s: float, what: str = "MinT call") -> T:
     """Await one SDK call under a hard deadline.
 
@@ -298,19 +430,38 @@ async def call_async(awaitable: Awaitable[T], *, timeout_s: float, what: str = "
         raise
 
 
+def is_fenced_error(exc: BaseException) -> bool:
+    """True when the trainer worker was fenced or cancelled and must be recreated from checkpoint."""
+    text = str(exc).lower()
+    return any(marker in text for marker in FENCED_ERROR_MARKERS)
+
+
+def is_session_lost_error(exc: BaseException) -> bool:
+    """True when the relay/Fleet rejected a call due to a 410 expired session, dropped link, or seq conflict."""
+    if getattr(exc, "status", None) == 410:
+        return True
+    name = type(exc).__name__.lower()
+    if "goneerror" in name or "sessionclosederror" in name:
+        return True
+    text = str(exc).lower()
+    return any(marker in text for marker in SESSION_LOST_MARKERS)
+
+
 def is_transient_error(exc: BaseException) -> bool:
     """True for an infrastructure failure a retry may fix; everything else is a bug or a refused request.
 
     Read off the SDK's error shapes without importing it: a deadline, dropped connection or truncated
-    generation stream (including ``httpx.TimeoutException`` / ``httpx.TransportError`` and SDK
-    ``/generate`` premature-EOF errors); an HTTP ``status`` of 408 / 429 / 5xx (any other 4xx is the
+    generation stream (including ``httpx.TimeoutException`` / ``httpx.TransportError``, SSL unexpected EOF,
+    and SDK ``/generate`` premature-EOF errors); an HTTP ``status`` of 408 / 429 / 5xx (any other 4xx is the
     caller's fault); ``retryable`` when there is no status (``APIConnectionError`` carries none):
     ``True`` is transient and an explicit ``False`` is final, whatever else the error carries; a
     ``RequestFailedError`` whose ``category`` is not ``"user"``. An exception with none of these
     (``KeyError``, ``AssertionError``, ``TypeError``, ``ValueError``, a ``RenderError``, or a
     deterministic ``/generate`` score error such as ``incomplete top-k scores``) is not transient.
     """
-    if isinstance(exc, TimeoutError | ConnectionError | StreamTruncatedError):
+    import ssl
+
+    if isinstance(exc, TimeoutError | ConnectionError | StreamTruncatedError | ssl.SSLError):
         return True
     httpx = sys.modules.get("httpx")
     if httpx is not None and isinstance(exc, httpx.TimeoutException | httpx.TransportError):
@@ -325,6 +476,11 @@ def is_transient_error(exc: BaseException) -> bool:
     retryable = getattr(exc, "retryable", None)
     if isinstance(retryable, bool):  # the SDK said so itself: never retry what it marked as final
         return retryable
+    lowered = str(exc).lower()
+    if any(marker in lowered for marker in TRANSIENT_TRANSPORT_ERROR_MARKERS):
+        return True
+    if type(exc).__name__ in {"APIConnectionError", "APITimeoutError"}:
+        return True
     if hasattr(exc, "category") and hasattr(exc, "request_id"):  # the work failed after the request was accepted
         return exc.category != "user"
     sdk = sys.modules.get("mind_recursive")
@@ -349,13 +505,23 @@ class SampledTokens:
 
 
 def _topk_rows(head: Any, n_tokens: int) -> tuple[PackedRows, PackedRows]:
-    """``mind_recursive.TopkLogprobs`` (row-major ``length x k`` lists) as two ``[length, k]`` tables."""
+    """``mind_recursive.TopkLogprobs`` (row-major ``length x k`` lists) as two ``[length, k]`` tables.
+
+    Stored compactly as int32 token ids (``'i'``, falling back to ``'q'`` only if any id exceeds int32)
+    and float32 logprobs (``'f'`` — matching the MinT wire dtype), halving top-k memory footprint.
+    """
     k, length = int(head.k), int(head.length)
     if length != n_tokens or len(head.token_ids) != length * k or len(head.logprobs) != length * k:
         raise ValueError(f"malformed top-k block: length={length}, k={k}, {len(head.token_ids)} ids, "
                          f"{len(head.logprobs)} logprobs for {n_tokens} sampled tokens")
-    return (PackedRows("q", length, k, array("q", head.token_ids)),
-            PackedRows("d", length, k, array("d", head.logprobs)))
+    try:
+        id_arr = array("i", head.token_ids)
+        id_code = "i"
+    except OverflowError:
+        id_arr = array("q", head.token_ids)
+        id_code = "q"
+    return (PackedRows(id_code, length, k, id_arr),
+            PackedRows("f", length, k, array("f", head.logprobs)))
 
 
 @dataclass
@@ -387,7 +553,11 @@ def _append_stream_topk(state: _StreamSequenceState, head: Any, *, index: int, n
     if any(not (-math.inf <= value < math.inf) for value in logprobs):
         raise ValueError(f"stream sequence {index}: invalid top-k logprob (nan or +inf)")
     assert state.topk_ids is not None and state.topk_lps is not None
-    state.topk_ids.extend(head.token_ids)
+    try:
+        state.topk_ids.extend(head.token_ids)
+    except OverflowError:
+        state.topk_ids = array("q", state.topk_ids)
+        state.topk_ids.extend(head.token_ids)
     state.topk_lps.extend(logprobs)
 
 
@@ -397,8 +567,8 @@ async def _collect_stream_once_async(
 ) -> list[SampledTokens]:
     states = [
         _StreamSequenceState(
-            topk_ids=array("q") if topk_sample_logprobs > 0 else None,
-            topk_lps=array("d") if topk_sample_logprobs > 0 else None,
+            topk_ids=array("i") if topk_sample_logprobs > 0 else None,
+            topk_lps=array("f") if topk_sample_logprobs > 0 else None,
         )
         for _ in range(num_samples)
     ]
@@ -480,8 +650,12 @@ async def _collect_stream_once_async(
     for state in states:
         if topk_sample_logprobs > 0:
             assert state.topk_ids is not None and state.topk_lps is not None
-            head_ids: PackedRows | None = PackedRows("q", len(state.tokens), topk_sample_logprobs, state.topk_ids)
-            head_lps: PackedRows | None = PackedRows("d", len(state.tokens), topk_sample_logprobs, state.topk_lps)
+            head_ids: PackedRows | None = PackedRows(
+                state.topk_ids.typecode, len(state.tokens), topk_sample_logprobs, state.topk_ids
+            )
+            head_lps: PackedRows | None = PackedRows(
+                state.topk_lps.typecode, len(state.tokens), topk_sample_logprobs, state.topk_lps
+            )
         else:
             head_ids, head_lps = None, None
         assert state.stop_reason is not None

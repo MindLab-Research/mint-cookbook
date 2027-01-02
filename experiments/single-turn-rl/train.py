@@ -15,8 +15,6 @@ import random
 import re
 import sys
 import time
-import types
-from collections import deque
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -34,9 +32,12 @@ from mint_cookbook.obs.records import rollout_row, token_audit_row
 from mint_cookbook.obs.run import RunWriter
 from mint_cookbook.obs.trace import TraceRecorder
 from mint_cookbook.rl import algo
+from mint_cookbook.rl.algo import compute_learning_rate
 from mint_cookbook.rl.rollout import run_group
 from mint_cookbook.rl.types import Outcome, OutcomeStatus, RolloutGroup, RolloutTask, TopKHead, Trajectory
 from mint_cookbook.runtime import (
+    CircuitBreaker,
+    CircuitBreakerError,  # noqa: F401
     FakeServiceClient,
     FakeUserClient,
     MintCallTimeoutError,
@@ -45,7 +46,11 @@ from mint_cookbook.runtime import (
     create_service_client,
     create_trainer,
     create_user_client,
+    expand_sample_stream_pool,
+    extract_optim_grad_norm,
     forward_backward_async,
+    is_fenced_error,
+    is_session_lost_error,
     is_transient_error,
     load_trainer_state,
     optim_step_async,
@@ -211,17 +216,6 @@ def sampled_entropy(trajectories: Sequence[Trajectory]) -> float:
     return total / count
 
 
-def grad_norm_from_optim(result: dict) -> float | None:
-    """Read the server grad norm when the step reports one. Missing is not a failed update."""
-    if "grad_norm" in result:
-        value = result["grad_norm"]
-    elif isinstance(result.get("metrics"), dict) and "grad_norm" in result["metrics"]:
-        value = result["metrics"]["grad_norm"]
-    else:
-        return None
-    return float(value)
-
-
 def save_retryable(exc: BaseException) -> bool:
     """Upload publication failures and transport faults can succeed on a later save of the same name."""
     if getattr(exc, "status", None) == 422:
@@ -342,11 +336,8 @@ def is_gone_error(exc: BaseException) -> bool:
 
 
 def is_lost_connection(exc: BaseException) -> bool:
-    """MinT marks an in-flight trainer/sampler call failed after composer/session drop or seq conflict."""
-    lowered = str(exc).lower()
-    if "idempotency conflict" in lowered or "resource sequence already exists" in lowered:
-        return True
-    return "lost connection" in lowered or is_gone_error(exc)
+    """MinT marks an in-flight trainer/sampler call failed after session drop, fencing, or seq conflict."""
+    return is_session_lost_error(exc) or is_fenced_error(exc)
 
 
 def is_incompatible_backend(exc: BaseException) -> bool:
@@ -533,195 +524,19 @@ async def publish_checkpoint(trainer, service_client, args, *, name: str, step: 
     return sampler, state_path, sampler_path, trainer
 
 
-def expand_sample_stream_pool(service_client, max_connections: int) -> None:
-    """Raise the live SDK sample-stream pool while preserving stream timeouts, HTTP/2, and keepalive."""
-    async_transport_attr = getattr(service_client, "async_transport", None)
-    if async_transport_attr is None or max_connections <= 0:
-        return
-    import httpx
-
-    transport = async_transport_attr() if callable(async_transport_attr) else async_transport_attr
-    if transport is None:
-        return
-    if getattr(transport, "_clients", None):
-        raise RuntimeError("sample-stream pool must be raised before the first sample")
-    original = transport._client
-    config = transport._config
-    client_options = getattr(transport, "_client_options", None)
-
-    def _client(self, pool: str, base_url: str):
-        if pool != "sample-stream":
-            return original(pool, base_url)
-        if self._closed:
-            raise RuntimeError("transport is closed")
-        key = f"{pool}:{base_url}"
-        client = self._clients.get(key)
-        if client is None:
-            limits = httpx.Limits(
-                max_connections=max_connections, max_keepalive_connections=max_connections,
-            )
-            if callable(client_options):
-                options = dict(client_options(pool, asynchronous=True))
-                options["limits"] = limits
-                if "transport" in options:
-                    old_transport = options.pop("transport")
-                    sock_opts = getattr(getattr(old_transport, "_pool", None), "_socket_options", None)
-                    transport_kwargs = {
-                        "limits": limits,
-                        "http2": options.get("http2", False),
-                        "trust_env": options.get("trust_env", config.trust_env),
-                    }
-                    if sock_opts is not None:
-                        transport_kwargs["socket_options"] = sock_opts
-                    options["transport"] = httpx.AsyncHTTPTransport(**transport_kwargs)
-                client = httpx.AsyncClient(
-                    base_url=base_url,
-                    **options,
-                    follow_redirects=False,
-                    headers={"Accept-Encoding": "identity"},
-                )
-            else:
-                read_timeout = getattr(config, "stream_read_timeout", config.timeout)
-                client = httpx.AsyncClient(
-                    base_url=base_url,
-                    timeout=httpx.Timeout(config.timeout, connect=config.connect_timeout, read=read_timeout),
-                    trust_env=config.trust_env,
-                    follow_redirects=False,
-                    limits=limits,
-                    headers={"Accept-Encoding": "identity"},
-                )
-            self._clients[key] = client
-        return client
-
-    transport._client = types.MethodType(_client, transport)
-
-
 def resolve_loss_config(args: argparse.Namespace) -> tuple[algo.OffPolicyConfig, str]:
     """Build ``OffPolicyConfig`` using Fireworks defaults for MIS/TIS/SC and PPO/CISPO clipping."""
-    loss_fn = args.loss_fn
-    weighting = args.weighting
-    mask_low, mask_high, truncate_at = args.mask_low, args.mask_high, args.truncate_at
-    if loss_fn != "importance_sampling":
-        if args.score_centering or weighting is not None or any(
-            v is not None for v in (mask_low, mask_high, truncate_at)
-        ):
-            raise ValueError(
-                f"--score-centering / --weighting / --mask-low / --mask-high / --truncate-at "
-                f"apply to --loss-fn importance_sampling only, not {loss_fn!r}"
-            )
-        config = algo.OffPolicyConfig(
-            loss_fn=loss_fn,
-            clip_low_threshold=args.clip_low,
-            clip_high_threshold=args.clip_high,
-        )
-        return config, "none"
-
-    if weighting is None:
-        if mask_low is not None or mask_high is not None:
-            weighting = "mis"
-        elif truncate_at is not None:
-            weighting = "tis"
-        elif args.score_centering:
-            # Fireworks rl-custom-loss.md: score centering defaults to weighting="none".
-            weighting = "none"
-        else:
-            weighting = "mis"
-
-    if weighting == "none":
-        if any(v is not None for v in (mask_low, mask_high, truncate_at)):
-            raise ValueError("--weighting none cannot be combined with --mask-low / --mask-high / --truncate-at")
-    elif weighting == "mis":
-        if mask_low is None:
-            mask_low = 0.5
-        if mask_high is None:
-            mask_high = 5.0
-    elif weighting == "tis":
-        if truncate_at is None:
-            truncate_at = 2.0
-    else:
-        raise ValueError(f"unsupported weighting: {weighting!r}")
-
-    topk = args.sc_k if args.score_centering else None
-    config = algo.OffPolicyConfig(
-        loss_fn="importance_sampling",
-        mask_low=mask_low,
-        mask_high=mask_high,
-        truncate_at=truncate_at,
+    return algo.resolve_loss_config(
+        loss_fn=args.loss_fn,
+        weighting=args.weighting,
+        mask_low=args.mask_low,
+        mask_high=args.mask_high,
+        truncate_at=args.truncate_at,
         score_centering=args.score_centering,
-        topk_sample_logprobs=topk,
+        sc_k=args.sc_k,
+        clip_low=args.clip_low,
+        clip_high=args.clip_high,
     )
-    return config, weighting
-
-
-def compute_learning_rate(
-    base_lr: float,
-    optim_step: int,
-    total_optim_steps: int,
-    *,
-    schedule: str = "constant",
-    warmup_steps: int = 0,
-    min_ratio: float = 0.0,
-) -> float:
-    """Per-optimizer-step LR schedule (constant / linear / cosine) with linear warmup."""
-    step = max(1, int(optim_step))
-    if warmup_steps > 0 and step <= warmup_steps:
-        return algo.warmup_learning_rate(base_lr, step, warmup_steps)
-    if schedule == "constant":
-        return float(base_lr)
-    decay_steps = max(1, int(total_optim_steps) - max(0, int(warmup_steps)))
-    progress = min(1.0, max(0.0, (step - max(0, int(warmup_steps))) / decay_steps))
-    if schedule == "linear":
-        factor = min_ratio + (1.0 - min_ratio) * (1.0 - progress)
-    elif schedule == "cosine":
-        factor = min_ratio + 0.5 * (1.0 - min_ratio) * (1.0 + math.cos(math.pi * progress))
-    else:
-        raise ValueError(f"unsupported lr schedule: {schedule!r}")
-    return float(base_lr * factor)
-
-
-class CircuitBreakerError(RuntimeError):
-    """Raised when consecutive or windowed rollout infrastructure failures exceed Fireworks limits."""
-
-
-class CircuitBreaker:
-    """Fireworks-aligned rollout failure guard: 5 consecutive or >= 50% in last 20 (after 10 obs)."""
-
-    def __init__(
-        self,
-        *,
-        max_consecutive: int = 5,
-        window_size: int = 20,
-        max_failure_rate: float = 0.5,
-        min_observations: int = 10,
-    ) -> None:
-        self.max_consecutive = int(max_consecutive)
-        self.window_size = max(1, int(window_size))
-        self.max_failure_rate = float(max_failure_rate)
-        self.min_observations = max(1, int(min_observations))
-        self.consecutive_failures = 0
-        self.total_failures = 0
-        self.window: deque[bool] = deque(maxlen=self.window_size)
-
-    def observe(self, failed: bool) -> None:
-        if self.max_consecutive <= 0:
-            return
-        self.window.append(bool(failed))
-        if failed:
-            self.consecutive_failures += 1
-            self.total_failures += 1
-        else:
-            self.consecutive_failures = 0
-        if self.consecutive_failures >= self.max_consecutive:
-            raise CircuitBreakerError(
-                f"circuit breaker tripped: {self.consecutive_failures} consecutive rollout infra failures"
-            )
-        if len(self.window) >= self.min_observations:
-            rate = sum(self.window) / len(self.window)
-            if rate >= self.max_failure_rate:
-                raise CircuitBreakerError(
-                    f"circuit breaker tripped: rollout infra failure rate {rate:.2%} "
-                    f"({sum(self.window)}/{len(self.window)}) >= {self.max_failure_rate:.2%}"
-                )
 
 
 @dataclass(frozen=True)
@@ -1199,7 +1014,9 @@ async def train(args: argparse.Namespace, *, service_client=None, renderer=None)
         )
         breaker = CircuitBreaker(
             max_consecutive=args.cb_max_consecutive,
-            max_failure_rate=args.cb_max_failure_rate,
+            max_failure_rate=args.cb_max_failure_rate if args.cb_max_consecutive > 0 else 1.01,
+            window_size=20,
+            min_observations=10,
         )
 
         def get_live_policy() -> tuple[object, int]:
@@ -1390,7 +1207,8 @@ async def train(args: argparse.Namespace, *, service_client=None, renderer=None)
                             for mb_idx, batch in enumerate(mini_batches):
                                 sub_group = RolloutGroup(group.group_id, group.task_id, [item[0] for item in batch])
                                 packed = algo.GroupAdvantages([item[1] for item in batch], False, mean_reward, 0.0)
-                                batch_datums = algo.build_minibatch_datums(
+                                batch_datums = await asyncio.to_thread(
+                                    algo.build_minibatch_datums,
                                     [(sub_group, packed)], loss, token_reduction=args.token_reduction,
                                     vocab_size=vocab_size,
                                 )
@@ -1402,10 +1220,22 @@ async def train(args: argparse.Namespace, *, service_client=None, renderer=None)
                                     timeout_s=args.train_timeout,
                                 )
                                 tracer.complete("forward_backward", "trainer", fb_mono, step=step, mini_batch=mb_idx)
+                                gate = await asyncio.to_thread(
+                                    algo.check_pre_optim_gate,
+                                    batch_datums,
+                                    trained.logprobs,
+                                    mask_low=loss.mask_low,
+                                    mask_high=loss.mask_high,
+                                    max_kl=args.kl_circuit_breaker if args.kl_circuit_breaker > 0 else None,
+                                    check_kl=(staleness == 0 and not datums),
+                                )
+                                if not gate.ok:
+                                    raise RuntimeError(f"step {step} mb{mb_idx} pre-optim gate tripped: {gate.reason}")
                                 optim_lags.append(max(0, updates - sample_updates))
                                 # train_infer_mismatch/* is same-weight only (staleness == 0, first mini-batch).
                                 if staleness == 0 and not datums:
-                                    mismatch = compute_train_infer_mismatch(
+                                    mismatch = await asyncio.to_thread(
+                                        compute_train_infer_mismatch,
                                         batch_datums, trained.logprobs,
                                         mask_low=loss.mask_low, mask_high=loss.mask_high,
                                     )
@@ -1422,7 +1252,7 @@ async def train(args: argparse.Namespace, *, service_client=None, renderer=None)
                                 tracer.complete("optim_step", "trainer", opt_mono, step=step, mini_batch=mb_idx)
                                 step_lr = mb_lr
                                 loss_sums.append(trained.loss_sum)
-                                grad_norm = grad_norm_from_optim(optim)
+                                grad_norm = extract_optim_grad_norm(optim)
                                 if grad_norm is not None:
                                     grad_norms.append(grad_norm)
                                 datums.extend(batch_datums)
@@ -1430,7 +1260,8 @@ async def train(args: argparse.Namespace, *, service_client=None, renderer=None)
                                 updates += 1
                             train_s = time.perf_counter() - train_start
                             if loss_sums:
-                                rollout_corr = compute_offpolicy_metrics(
+                                rollout_corr = await asyncio.to_thread(
+                                    compute_offpolicy_metrics,
                                     datums, all_trainer_logprobs,
                                     mask_low=loss.mask_low, mask_high=loss.mask_high,
                                     truncate_at=loss.truncate_at,
@@ -1483,7 +1314,9 @@ async def train(args: argparse.Namespace, *, service_client=None, renderer=None)
                             break
                         except Exception as exc:
                             last_exc = exc
-                            if attempt == LOST_CONNECTION_ATTEMPTS or not is_lost_connection(exc):
+                            if attempt == LOST_CONNECTION_ATTEMPTS or not (
+                                is_lost_connection(exc) or is_transient_error(exc)
+                            ):
                                 raise
                             writer.log(
                                 f"step {step} train attempt {attempt} failed: {exc}; "
@@ -1639,6 +1472,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="log token_audit.jsonl for up to K trained datums per step (0 disables)")
     parser.add_argument("--train-timeout", type=float, default=2400.0,
                         help="seconds to wait for one forward_backward or optim_step")
+    parser.add_argument("--kl-circuit-breaker", type=float, default=0.05,
+                        help="abort before optim_step if lag=0 train-infer KL exceeds this (<=0 disables)")
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--no-thinking", action="store_true")
     parser.add_argument("--dry-run", action="store_true")
